@@ -22,10 +22,10 @@ export const DEFAULT_ANTIBAN: AntiBanSettings = {
   enableMessageSpinning: true,
   enableSpintax: true,
   enableZeroWidthNoise: true,
-  minDelaySeconds: 4,
-  maxDelaySeconds: 10,
-  batchSize: 15,
-  batchPauseMinutes: 2,
+  minDelaySeconds: 8,
+  maxDelaySeconds: 18,
+  batchSize: 25,
+  batchPauseMinutes: 5,
   simulateTyping: true,
 };
 

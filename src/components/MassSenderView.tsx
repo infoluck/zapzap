@@ -91,6 +91,7 @@ export const MassSenderView: React.FC<MassSenderViewProps> = ({
   const [minDelay, setMinDelay] = useState<number>(antiBanSettings.minDelaySeconds);
   const [maxDelay, setMaxDelay] = useState<number>(antiBanSettings.maxDelaySeconds);
   const [batchSize, setBatchSize] = useState<number>(antiBanSettings.batchSize);
+  const [batchPauseMinutes, setBatchPauseMinutes] = useState<number>(antiBanSettings.batchPauseMinutes);
 
   // Active execution state
   const [isExecuting, setIsExecuting] = useState<boolean>(false);
@@ -176,7 +177,7 @@ export const MassSenderView: React.FC<MassSenderViewProps> = ({
       minDelaySeconds: minDelay,
       maxDelaySeconds: maxDelay,
       batchSize,
-      batchPauseMinutes: 2,
+      batchPauseMinutes,
       simulateTyping: true,
     },
     logs,
@@ -269,6 +270,8 @@ export const MassSenderView: React.FC<MassSenderViewProps> = ({
       minDelaySeconds: minDelay,
       maxDelaySeconds: maxDelay,
       batchSize,
+      batchPauseMinutes,
+      simulateTyping: true,
     };
     onSaveAntiBanSettings(updated);
   };
@@ -321,7 +324,7 @@ export const MassSenderView: React.FC<MassSenderViewProps> = ({
           minDelaySeconds: minDelay,
           maxDelaySeconds: maxDelay,
           batchSize,
-          batchPauseMinutes: 2,
+          batchPauseMinutes,
           simulateTyping: true,
         },
         logs: [],
@@ -396,7 +399,12 @@ export const MassSenderView: React.FC<MassSenderViewProps> = ({
       index
     );
 
-    // Calculate dynamic safe delay
+    const shouldPauseAfterBatch =
+      batchSize > 0 &&
+      ((index + 1) % batchSize === 0) &&
+      index + 1 < contactQueue.length;
+
+    // Calculate dynamic safe delay between individual sends.
     const delay = getRandomDelay(minDelay, maxDelay);
     setCountdownSeconds(delay);
 
@@ -454,8 +462,20 @@ export const MassSenderView: React.FC<MassSenderViewProps> = ({
           )
         );
 
-        // Process next if not cancelled
+        // Process next if not cancelled. If we reached the configured batch limit,
+        // pause for the regulator cooldown before continuing.
         if (isExecutingRef.current) {
+          if (shouldPauseAfterBatch) {
+            const pauseSeconds = Math.max(1, batchPauseMinutes * 60);
+            setCountdownSeconds(pauseSeconds);
+            setTimeout(() => {
+              if (isExecutingRef.current && !isPausedRef.current) {
+                processNextContact(index + 1, campaignId, updatedLogs, contactQueue);
+              }
+            }, pauseSeconds * 1000);
+            return;
+          }
+
           processNextContact(index + 1, campaignId, updatedLogs, contactQueue);
         }
       }
@@ -825,9 +845,53 @@ export const MassSenderView: React.FC<MassSenderViewProps> = ({
                 />
               </div>
 
+              <div>
+                <label className="block text-xs font-semibold uppercase tracking-wider text-gray-700 mb-1">
+                  Tamanho do lote
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={500}
+                  value={batchSize}
+                  onChange={(e) => setBatchSize(Math.max(1, Number(e.target.value) || 1))}
+                  className="w-full px-3 py-2 rounded-lg border border-gray-300 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                />
+                <div className="mt-2 flex flex-wrap gap-2">
+                  {[10, 25, 50, 100].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setBatchSize(preset)}
+                      className={`px-2.5 py-1 rounded-full text-[10px] font-bold border transition ${
+                        batchSize === preset
+                          ? 'bg-emerald-100 border-emerald-500 text-emerald-900'
+                          : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-50'
+                      }`}
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold uppercase tracking-wider text-gray-700 mb-1">
+                  Pausa entre lotes (minutos)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={120}
+                  value={batchPauseMinutes}
+                  onChange={(e) => setBatchPauseMinutes(Math.max(1, Number(e.target.value) || 1))}
+                  className="w-full px-3 py-2 rounded-lg border border-gray-300 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                />
+              </div>
+
               <div className="sm:col-span-2">
                 <p className="text-xs text-gray-500">
-                  🛡️ <strong>Variação Humana:</strong> Entre cada envio, o sistema aguarda um tempo randômico entre {minDelay}s e {maxDelay}s para reproduzir o comportamento de digitação natural de um usuário.
+                  🛡️ <strong>Variação Humana:</strong> Entre cada envio, o sistema aguarda um tempo randômico entre {minDelay}s e {maxDelay}s. Quando o lote atingir {batchSize} contatos, ele faz uma pausa preventiva de {batchPauseMinutes} minuto(s) antes de continuar.
                 </p>
               </div>
             </div>
