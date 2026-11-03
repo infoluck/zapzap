@@ -1521,98 +1521,113 @@ export const whatsappGatewayService = {
 
     const baseUrl = config.baseUrl.replace(/\/+$/, '');
     const trimmedKey = config.apiKey.trim();
+    const targetInstance = config.instanceName?.trim();
+    const encodedTarget = targetInstance ? encodeURIComponent(targetInstance) : '';
 
     try {
       if (config.provider === 'evolution') {
-        // Step 1: Initialize connection session ONCE with valid event subscription
-        try {
-          await fetch('/api/whatsapp-proxy', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              url: `${baseUrl}/instance/connect`,
+        const connectCandidates = [
+          ...(encodedTarget ? [`${baseUrl}/instance/connect/${encodedTarget}`] : []),
+          `${baseUrl}/instance/connect`,
+        ];
+
+        for (const connectUrl of connectCandidates) {
+          try {
+            await fetch('/api/whatsapp-proxy', {
               method: 'POST',
-              apiKey: trimmedKey,
-              payload: { subscribe: ['MESSAGE'] },
-            }),
-          });
-        } catch {
-          // ignore error and proceed to poll qr
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                url: connectUrl,
+                method: 'POST',
+                apiKey: trimmedKey,
+                payload: { subscribe: ['MESSAGE'] },
+              }),
+            });
+          } catch {
+            // ignore error and proceed to poll qr
+          }
         }
 
-        // Wait 2.5 seconds for WhatsApp server handshaking
         await new Promise((resolve) => setTimeout(resolve, 2500));
 
-        // Step 2: Poll /instance/qr up to 4 times (without calling /instance/connect again)
+        const qrCandidates = [
+          ...(encodedTarget ? [`${baseUrl}/instance/qr/${encodedTarget}`, `${baseUrl}/instance/qrcode/${encodedTarget}`] : []),
+          `${baseUrl}/instance/qr`,
+          `${baseUrl}/instance/connect/${encodedTarget || ''}`.replace(/\/$/, ''),
+        ];
+
         for (let attempt = 1; attempt <= 4; attempt++) {
-          const qrRes = await fetch('/api/whatsapp-proxy', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              url: `${baseUrl}/instance/qr`,
-              method: 'GET',
-              apiKey: trimmedKey,
-            }),
-          });
+          for (const qrUrl of qrCandidates) {
+            if (!qrUrl) continue;
+            const qrRes = await fetch('/api/whatsapp-proxy', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                url: qrUrl,
+                method: 'GET',
+                apiKey: trimmedKey,
+              }),
+            });
 
-          if (qrRes.ok) {
-            const proxyData = await qrRes.json();
-            if (proxyData.status >= 200 && proxyData.status < 300) {
-              if (proxyData.base64 && typeof proxyData.base64 === 'string') {
-                return {
-                  status: 'qr_ready',
-                  qrCodeBase64: proxyData.base64,
-                  message: 'QR Code pronto. Aponte a câmera do WhatsApp.',
-                };
-              }
-              let parsed: any = null;
-              try {
-                parsed = typeof proxyData.text === 'string' ? JSON.parse(proxyData.text) : proxyData;
-              } catch {
-                parsed = null;
-              }
-
-              const qrCandidate =
-                parsed?.data?.qrcode ||
-                parsed?.qrcode ||
-                parsed?.data?.base64 ||
-                parsed?.base64 ||
-                parsed?.data?.code ||
-                parsed?.code ||
-                proxyData.text;
-
-              if (typeof qrCandidate === 'string' && qrCandidate.trim().length > 10) {
-                let finalDataUrl = qrCandidate.trim();
-                if (finalDataUrl.startsWith('data:image')) {
+            if (qrRes.ok) {
+              const proxyData = await qrRes.json();
+              if (proxyData.status >= 200 && proxyData.status < 300) {
+                if (proxyData.base64 && typeof proxyData.base64 === 'string') {
                   return {
                     status: 'qr_ready',
-                    qrCodeBase64: finalDataUrl,
-                    pairingCode: parsed?.data?.code || parsed?.code || null,
+                    qrCodeBase64: proxyData.base64,
                     message: 'QR Code pronto. Aponte a câmera do WhatsApp.',
                   };
                 }
-                if (finalDataUrl.startsWith('iVBORw0KGgo') || (finalDataUrl.length > 200 && !finalDataUrl.includes(' '))) {
-                  finalDataUrl = `data:image/png;base64,${finalDataUrl}`;
+                let parsed: any = null;
+                try {
+                  parsed = typeof proxyData.text === 'string' ? JSON.parse(proxyData.text) : proxyData;
+                } catch {
+                  parsed = null;
+                }
+
+                const qrCandidate =
+                  parsed?.data?.qrcode ||
+                  parsed?.qrcode ||
+                  parsed?.data?.base64 ||
+                  parsed?.base64 ||
+                  parsed?.data?.code ||
+                  parsed?.code ||
+                  proxyData.text;
+
+                if (typeof qrCandidate === 'string' && qrCandidate.trim().length > 10) {
+                  let finalDataUrl = qrCandidate.trim();
+                  if (finalDataUrl.startsWith('data:image')) {
+                    return {
+                      status: 'qr_ready',
+                      qrCodeBase64: finalDataUrl,
+                      pairingCode: parsed?.data?.code || parsed?.code || null,
+                      message: 'QR Code pronto. Aponte a câmera do WhatsApp.',
+                    };
+                  }
+                  if (finalDataUrl.startsWith('iVBORw0KGgo') || (finalDataUrl.length > 200 && !finalDataUrl.includes(' '))) {
+                    finalDataUrl = `data:image/png;base64,${finalDataUrl}`;
+                    return {
+                      status: 'qr_ready',
+                      qrCodeBase64: finalDataUrl,
+                      pairingCode: parsed?.data?.code || parsed?.code || null,
+                      message: 'QR Code pronto. Aponte a câmera do WhatsApp.',
+                    };
+                  }
+                  const qrCodeServiceUrl = `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(finalDataUrl)}`;
                   return {
                     status: 'qr_ready',
-                    qrCodeBase64: finalDataUrl,
+                    qrCodeBase64: qrCodeServiceUrl,
                     pairingCode: parsed?.data?.code || parsed?.code || null,
-                    message: 'QR Code pronto. Aponte a câmera do WhatsApp.',
+                    message: 'QR Code gerado. Aponte a câmera do WhatsApp.',
                   };
                 }
-                const qrCodeServiceUrl = `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(finalDataUrl)}`;
+              } else if (proxyData.text && (proxyData.text.includes('53300') || proxyData.text.includes('too many clients'))) {
                 return {
-                  status: 'qr_ready',
-                  qrCodeBase64: qrCodeServiceUrl,
-                  pairingCode: parsed?.data?.code || parsed?.code || null,
-                  message: 'QR Code gerado. Aponte a câmera do WhatsApp.',
+                  status: 'disconnected',
+                  message: 'O PostgreSQL do servidor atingiu o limite de conexões (SQLSTATE 53300). Reinicie o container da Evolution API no painel do Easypanel para liberar.',
                 };
               }
-            } else if (proxyData.text && (proxyData.text.includes('53300') || proxyData.text.includes('too many clients'))) {
-              return {
-                status: 'disconnected',
-                message: 'O PostgreSQL do servidor atingiu o limite de conexões (SQLSTATE 53300). Reinicie o container da Evolution API no painel do Easypanel para liberar.',
-              };
             }
           }
 
@@ -1649,6 +1664,8 @@ export const whatsappGatewayService = {
 
     const baseUrl = config.baseUrl.replace(/\/+$/, '');
     const cleanPhone = cleanPhoneNumber(phoneNumber);
+    const targetInstance = config.instanceName?.trim();
+    const encodedTarget = targetInstance ? encodeURIComponent(targetInstance) : '';
     if (!cleanPhone || cleanPhone.length < 8) {
       return { success: false, error: 'Número de telefone inválido para pareamento.' };
     }
@@ -1656,39 +1673,46 @@ export const whatsappGatewayService = {
     try {
       if (config.provider === 'evolution') {
         const trimmedKey = config.apiKey.trim();
-        const res = await fetch('/api/whatsapp-proxy', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            url: `${baseUrl}/instance/pair`,
+        const pairCandidates = [
+          ...(encodedTarget ? [`${baseUrl}/instance/pair/${encodedTarget}`] : []),
+          `${baseUrl}/instance/pair`,
+        ];
+
+        for (const pairUrl of pairCandidates) {
+          const res = await fetch('/api/whatsapp-proxy', {
             method: 'POST',
-            apiKey: trimmedKey,
-            payload: { phone: cleanPhone },
-          }),
-        });
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              url: pairUrl,
+              method: 'POST',
+              apiKey: trimmedKey,
+              payload: { phone: cleanPhone },
+            }),
+          });
 
-        if (res.ok) {
-          const proxyData = await res.json();
-          let json: any = {};
-          try {
-            json = typeof proxyData.text === 'string' ? JSON.parse(proxyData.text) : proxyData;
-          } catch {
-            json = proxyData;
-          }
+          if (res.ok) {
+            const proxyData = await res.json();
+            let json: any = {};
+            try {
+              json = typeof proxyData.text === 'string' ? JSON.parse(proxyData.text) : proxyData;
+            } catch {
+              json = proxyData;
+            }
 
-          const code =
-            json?.data?.PairingCode ||
-            json?.data?.pairingCode ||
-            json?.PairingCode ||
-            json?.pairingCode ||
-            json?.code ||
-            json?.data?.code;
+            const code =
+              json?.data?.PairingCode ||
+              json?.data?.pairingCode ||
+              json?.PairingCode ||
+              json?.pairingCode ||
+              json?.code ||
+              json?.data?.code;
 
-          if (code) {
-            return { success: true, pairingCode: String(code) };
-          }
-          if (json?.error) {
-            return { success: false, error: json.error };
+            if (code) {
+              return { success: true, pairingCode: String(code) };
+            }
+            if (json?.error) {
+              return { success: false, error: json.error };
+            }
           }
         }
       }
