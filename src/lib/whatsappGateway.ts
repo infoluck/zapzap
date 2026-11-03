@@ -41,6 +41,41 @@ export interface SendMessageResult {
   rawResponse?: any;
 }
 
+function isTruthyConnectionFlag(value: unknown): boolean {
+  return value === true || value === 'true' || value === 'True' || value === 1 || value === '1';
+}
+
+function detectConnectedState(payload: any): boolean {
+  if (!payload || typeof payload !== 'object') return false;
+
+  const candidates = [
+    payload?.LoggedIn,
+    payload?.loggedIn,
+    payload?.connected,
+    payload?.Connected,
+    payload?.isLogged,
+    payload?.isConnected,
+    payload?.status,
+    payload?.state,
+    payload?.data?.LoggedIn,
+    payload?.data?.loggedIn,
+    payload?.data?.connected,
+    payload?.data?.Connected,
+    payload?.data?.state,
+    payload?.data?.status,
+    payload?.instance?.state,
+    payload?.instance?.status,
+    payload?.instance?.loggedIn,
+    payload?.instance?.connected,
+  ];
+
+  return candidates.some((value) => {
+    if (typeof value === 'boolean') return value;
+    if (typeof value === 'string') return ['open', 'connected', 'online', 'loggedin', 'true'].includes(value.toLowerCase());
+    return false;
+  });
+}
+
 export interface GatewayConnectionResult {
   status: 'connected' | 'disconnected' | 'qr_ready' | 'connecting';
   qrCodeBase64?: string | null;
@@ -185,18 +220,7 @@ export const whatsappGatewayService = {
             // CRITICAL: Connected: true ONLY indicates the TCP connection to WhatsApp server is up.
             // LoggedIn: true indicates the user has actively scanned the QR code and authenticated!
             // When disconnected or after logout, LoggedIn is false even if Connected is true.
-            let isConnected = false;
-            if (statusData?.data && typeof statusData.data.LoggedIn === 'boolean') {
-              isConnected = statusData.data.LoggedIn === true;
-            } else {
-              isConnected =
-                statusData?.connected === true ||
-                statusData?.state === 'open' ||
-                statusData?.state === 'connected' ||
-                statusData?.status === 'connected' ||
-                statusData?.instance?.state === 'open' ||
-                (statusData?.data?.Connected === true && !('LoggedIn' in (statusData?.data || {})));
-            }
+            const isConnected = detectConnectedState(statusData);
 
             if (isConnected) {
               const displayName =
@@ -1556,7 +1580,42 @@ export const whatsappGatewayService = {
           `${baseUrl}/instance/connect/${encodedTarget || ''}`.replace(/\/$/, ''),
         ];
 
+        const statusCandidates = [
+          `${baseUrl}/instance/status`,
+          ...(encodedTarget ? [`${baseUrl}/instance/connectionState/${encodedTarget}`] : []),
+        ];
+
         for (let attempt = 1; attempt <= 4; attempt++) {
+          for (const statusUrl of statusCandidates) {
+            try {
+              const statusRes = await fetch('/api/whatsapp-proxy', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  url: statusUrl,
+                  method: 'GET',
+                  apiKey: trimmedKey,
+                }),
+              });
+
+              if (statusRes.ok) {
+                const statusPayload = await statusRes.json().catch(() => null);
+                const parsedStatus = typeof statusPayload?.text === 'string' ? JSON.parse(statusPayload.text) : statusPayload;
+                if (detectConnectedState(parsedStatus)) {
+                  return {
+                    status: 'connected',
+                    phoneNumber: parsedStatus?.data?.Phone || parsedStatus?.phone || parsedStatus?.name || 'WhatsApp Conectado',
+                    pushName: parsedStatus?.data?.Name || parsedStatus?.name || 'WhatsApp Web (Evolution API)',
+                    platform: 'WhatsApp Web (Evolution API)',
+                    battery: 100,
+                  };
+                }
+              }
+            } catch {
+              // ignore and continue polling the QR routes
+            }
+          }
+
           for (const qrUrl of qrCandidates) {
             if (!qrUrl) continue;
             const qrRes = await fetch('/api/whatsapp-proxy', {
