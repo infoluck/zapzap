@@ -1551,20 +1551,22 @@ export const whatsappGatewayService = {
     try {
       if (config.provider === 'evolution') {
         const connectCandidates = [
-          ...(encodedTarget ? [`${baseUrl}/instance/connect/${encodedTarget}`] : []),
-          `${baseUrl}/instance/connect`,
+          ...(encodedTarget ? [{ method: 'GET', url: `${baseUrl}/instance/connect/${encodedTarget}` }] : []),
+          { method: 'GET', url: `${baseUrl}/instance/connect` },
+          ...(encodedTarget ? [{ method: 'POST', url: `${baseUrl}/instance/connect/${encodedTarget}` }] : []),
+          { method: 'POST', url: `${baseUrl}/instance/connect` },
         ];
 
-        for (const connectUrl of connectCandidates) {
+        for (const connect of connectCandidates) {
           try {
             await fetch('/api/whatsapp-proxy', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
-                url: connectUrl,
-                method: 'POST',
+                url: connect.url,
+                method: connect.method,
                 apiKey: trimmedKey,
-                payload: { subscribe: ['MESSAGE'] },
+                payload: connect.method === 'POST' ? { subscribe: ['MESSAGE'] } : undefined,
               }),
             });
           } catch {
