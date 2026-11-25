@@ -60,6 +60,12 @@ jobs:
           echo "TAGS=$TAGS" >> $GITHUB_OUTPUT
           echo "Generated tags: $TAGS"
 
+      # Identifica o build: commit + hora. O app mostra isso em /api/health e no selo de versão da tela,
+      # então dá para conferir se o deploy automático realmente publicou esta versão.
+      - name: Build metadata
+        id: build_meta
+        run: echo "BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> $GITHUB_OUTPUT
+
       - name: Build and push Docker image
         uses: docker/build-push-action@v6
         with:
@@ -67,6 +73,9 @@ jobs:
           file: ./Dockerfile
           push: true
           tags: ${{ steps.docker_tags.outputs.TAGS }}
+          build-args: |
+            GIT_SHA=${{ github.sha }}
+            BUILD_TIME=${{ steps.build_meta.outputs.BUILD_TIME }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -92,6 +101,8 @@ jobs:
 
           echo "### 🚀 Deploy Easypanel (PRODUCAO)" >> $GITHUB_STEP_SUMMARY
           echo "- **Imagem:** \`${{ steps.docker_tags.outputs.TAGS }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- **Commit:** \`${GITHUB_SHA::7}\` (compilado em ${{ steps.build_meta.outputs.BUILD_TIME }})" >> $GITHUB_STEP_SUMMARY
+          echo "- **Conferir no ar:** \`/api/health\` deve mostrar \`\"commit\": \"${GITHUB_SHA::7}\"\`" >> $GITHUB_STEP_SUMMARY
           echo "- **Status HTTP:** \`$HTTP_STATUS\`" >> $GITHUB_STEP_SUMMARY
 
           if [ "$HTTP_STATUS" -ge 200 ] && [ "$HTTP_STATUS" -lt 300 ]; then

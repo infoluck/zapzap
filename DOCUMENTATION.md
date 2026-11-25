@@ -46,6 +46,11 @@ Ao assumir este projeto, observe rigorosamente as seguintes diretrizes para mant
   ```
   *(Roda `node dist/server.cjs`).*
 
+### 2.1.0. Como saber qual versão está no ar
+- Abra `https://<seu-dominio>/api/health`: mostra `version`, `commit` (7 caracteres) e `builtAt` (hora da compilação da imagem). O mesmo aparece num selo `v1.0.0-alpha · abc1234` no cabeçalho (telas grandes) e abaixo do login (passe o mouse para ver a data).
+- Compare o `commit` com o do GitHub (`git log -1 --format=%h`) ou com o resumo da execução do pipeline em Actions. Se forem iguais, o deploy funcionou.
+- O arquivo `VERSION` só muda quando alguém o edita; o que prova um deploy novo é o `commit`/`builtAt`, injetados pelo pipeline (`GIT_SHA`/`BUILD_TIME` → `APP_COMMIT`/`APP_BUILT_AT`). Se o navegador ainda tiver o JavaScript antigo, o selo fica âmbar ("Nova versão publicada — recarregar").
+
 ### 2.1.1. Banco de Dados (Prisma)
 - Configure `DATABASE_URL` no `.env` (veja `.env.example`).
 - Aplicar migrations em dev: `npm run db:migrate`; em produção: `npm run db:deploy`.
@@ -362,6 +367,8 @@ Implementado em `src/lib/antiBanEngine.ts`:
 ---
 
 ## 7. 🔌 Integração WhatsApp & Evolution API (Easypanel)
+
+> **Servidor em uso: Evolution Go** (log `[GIN]`). Só existem rotas na raiz, sem o nome da instância (o token identifica a instância): `POST /instance/connect`, `GET /instance/qr`, `GET /instance/status`. Rotas como `/instance/connect/<nome>`, `/instance/qr/<nome>` e `/instance/connectionState/<nome>` são da Evolution v2 e devolvem 404 no Go. O app descobre o tipo de servidor uma vez por instância e lembra (`detectedModes`). "Conectado" = `LoggedIn: true` (no Go, `Connected: true` só indica que o servidor falou com o WhatsApp, antes da leitura do QR). A chave só vai no cabeçalho `apikey`, nunca em `?apikey=`.
 
 Configure a Base URL, o nome da instância e a API Key na tela **Conexão WhatsApp** (salvas em `app_settings`). Não registre chaves neste documento.
 

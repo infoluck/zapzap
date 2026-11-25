@@ -14,6 +14,7 @@ import {
   ShieldCheck
 } from 'lucide-react';
 import { WhatsAppSession } from '../types';
+import { VersionBadge } from './VersionBadge';
 
 export type ActiveTab = 'conversas' | 'perfis' | 'templates' | 'disparos' | 'conexao' | 'historico' | 'admin';
 
@@ -67,6 +68,7 @@ export const Header: React.FC<HeaderProps> = ({
                   <span className={`w-1.5 h-1.5 rounded-full ${isDbConnected ? 'bg-blue-600' : 'bg-gray-400'}`} />
                   PostgreSQL
                 </span>
+                <VersionBadge className="hidden lg:inline-flex" />
               </div>
               <p className="text-xs text-gray-500 hidden sm:block">
                 Gestão de Perfis, Vínculo de Contatos e Disparos em Massa com Mesclagem

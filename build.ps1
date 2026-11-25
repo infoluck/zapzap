@@ -39,7 +39,14 @@ if ($Release) {
 }
 
 $tagArgs = $TAGS | ForEach-Object { @("-t", $_) }
-docker build @tagArgs -f ./Dockerfile .
+
+# Identifica o build (aparece em /api/health e no selo de versao da tela)
+$GIT_SHA = (git rev-parse HEAD 2>$null)
+if (-not $GIT_SHA) { $GIT_SHA = "unknown" }
+$BUILD_TIME = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+Write-Host "Commit: $($GIT_SHA.Substring(0, [Math]::Min(7, $GIT_SHA.Length)))  Compilado em: $BUILD_TIME" -ForegroundColor DarkGray
+
+docker build @tagArgs --build-arg "GIT_SHA=$GIT_SHA" --build-arg "BUILD_TIME=$BUILD_TIME" -f ./Dockerfile .
 if ($LASTEXITCODE -ne 0) { throw "Falha no docker build (exit code $LASTEXITCODE)" }
 foreach ($t in $TAGS) {
     docker push $t

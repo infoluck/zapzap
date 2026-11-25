@@ -6,6 +6,7 @@ import { getDb, closeDb } from './src/db/index';
 import { registerAuthRoutes, requireAuth, verifyMailerOnStartup } from './src/server/auth';
 import { registerEvolutionRoutes, claimLegacyData } from './src/server/evolution';
 import { isAdminEmail } from './src/server/admin';
+import { getVersionInfo } from './src/server/version';
 
 // Settings a user may store (the Evolution server config lives in .env, not here)
 const ALLOWED_SETTINGS = new Set(['session', 'anti_ban_settings']);
@@ -203,7 +204,8 @@ async function startServer() {
 
   app.get('/api/health', handle('checking health', async (req, res) => {
     await db.$queryRaw`SELECT 1`;
-    res.json({ status: 'ok', database: 'postgres_prisma' });
+    // Public on purpose: lets anyone confirm which build is live (version, commit, build time). No secrets here.
+    res.json({ status: 'ok', database: 'postgres_prisma', ...getVersionInfo() });
   }));
 
   // ------------------------------------------
@@ -482,7 +484,9 @@ async function startServer() {
   }
 
   const server = app.listen(PORT, '0.0.0.0', () => {
+    const v = getVersionInfo();
     console.log(`Server running on http://0.0.0.0:${PORT}`);
+    console.log(`🏷️ Versão ${v.version} | commit ${v.commit} | compilada em ${v.builtAt ?? 'ambiente de desenvolvimento'}`);
     // Self-check written to the logs: makes deploy problems (SMTP/DB) visible without guessing
     verifyMailerOnStartup();
     db.$queryRaw`SELECT 1`

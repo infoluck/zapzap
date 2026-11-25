@@ -223,6 +223,24 @@ export async function claimLegacyData(adminId: string): Promise<void> {
   }
 }
 
+/**
+ * Per-user cap on proxy calls. Normal use is a few requests per minute (a status check every 12 s plus
+ * ~5 when generating a QR Code). If a bug in the browser code ever loops, this stops it from flooding the
+ * user's Evolution server instead of passing every call through.
+ */
+const PROXY_LIMIT = Number(process.env.PROXY_MAX_PER_MINUTE) || 90;
+const proxyHits = new Map<string, { count: number; resetAt: number }>();
+function proxyAllowed(userId: string): boolean {
+  const now = Date.now();
+  const e = proxyHits.get(userId);
+  if (!e || e.resetAt < now) {
+    proxyHits.set(userId, { count: 1, resetAt: now + 60_000 });
+    return true;
+  }
+  e.count++;
+  return e.count <= PROXY_LIMIT;
+}
+
 const envelope = (res: Response, status: number, error: string) =>
   res.json({ status, contentType: 'application/json', text: JSON.stringify({ error }) });
 
@@ -345,6 +363,10 @@ export function registerEvolutionRoutes(app: Express) {
       const { url, method = 'GET', payload } = req.body || {};
       if (!url || typeof url !== 'string') return res.status(400).json({ error: 'URL is required' });
 
+      if (!proxyAllowed(userId(req))) {
+        return envelope(res, 503, 'Muitas requisições ao WhatsApp em pouco tempo. Aguarde um minuto e tente novamente.');
+      }
+
       const conn = await loadConnection(userId(req));
       if (!conn) {
         return envelope(res, 503, 'Configure a conexão com a Evolution API na tela de Conexão (botão "Configurar conexão").');
@@ -385,18 +407,8 @@ export function registerEvolutionRoutes(app: Express) {
         signal: AbortSignal.timeout(60000),
       };
 
-      let apiRes = await fetch(`${conn.baseUrl}${path}`, init);
-
-      // Some Evolution builds only accept the token as a query param
-      if ([401, 403, 404].includes(apiRes.status)) {
-        const sep = path.includes('?') ? '&' : '?';
-        try {
-          const fallback = await fetch(`${conn.baseUrl}${path}${sep}apikey=${encodeURIComponent(conn.apiKey)}`, init);
-          if (fallback.ok || (apiRes.status === 404 && fallback.status !== 404)) apiRes = fallback;
-        } catch {
-          // keep first response
-        }
-      }
+      // The key travels only in the apikey header. Never as ?apikey= in the URL: URLs are written to access logs.
+      const apiRes = await fetch(`${conn.baseUrl}${path}`, init);
 
       const contentType = apiRes.headers.get('content-type') || '';
       if (contentType.includes('image')) {

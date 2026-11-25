@@ -2,6 +2,7 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import path from 'path';
 import {defineConfig, Plugin} from 'vite';
+import {getVersionInfo} from './src/server/version';
 
 function whatsappProxyPlugin(): Plugin {
   return {
@@ -85,7 +86,13 @@ function whatsappProxyPlugin(): Plugin {
 }
 
 export default defineConfig(() => {
+  const build = getVersionInfo(); // versão + commit + hora (injetados pelo Docker/CI)
   return {
+    define: {
+      __APP_VERSION__: JSON.stringify(build.version),
+      __APP_COMMIT__: JSON.stringify(build.commit),
+      __APP_BUILT_AT__: JSON.stringify(build.builtAt ?? ''),
+    },
     plugins: [react(), tailwindcss(), whatsappProxyPlugin()],
     resolve: {
       alias: {

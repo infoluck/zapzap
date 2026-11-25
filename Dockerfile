@@ -12,6 +12,12 @@ COPY package.json package-lock.json ./
 COPY prisma ./prisma
 RUN npm ci
 
+# Identificação do build (o CI passa o commit e a hora). Aparece em /api/health e no selo de versão da tela.
+ARG GIT_SHA=unknown
+ARG BUILD_TIME=
+ENV APP_COMMIT=$GIT_SHA
+ENV APP_BUILT_AT=$BUILD_TIME
+
 COPY . .
 RUN npm run build
 

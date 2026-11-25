@@ -151,7 +151,10 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
   };
 
   // Explicitly generate fresh QR Code by triggering connect + polling qr
+  const generatingRef = useRef(false); // evita dois fluxos de QR ao mesmo tempo (duplo clique)
   const handleGenerateFreshQr = async () => {
+    if (generatingRef.current) return;
+    generatingRef.current = true;
     setIsGeneratingQr(true);
     setIsLoading(true);
     setErrorMessage(null);
@@ -220,6 +223,7 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
     } catch (err: any) {
       setErrorMessage(err.message || 'Erro ao gerar QR Code.');
     } finally {
+      generatingRef.current = false;
       setIsGeneratingQr(false);
       setIsLoading(false);
     }

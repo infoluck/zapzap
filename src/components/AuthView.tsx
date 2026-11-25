@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Send, Mail, Lock, Eye, EyeOff, Loader2, CheckCircle2, AlertCircle, MailCheck } from 'lucide-react';
 import { authApi, AuthError, AuthUser } from '../lib/auth';
+import { VersionBadge } from './VersionBadge';
 
 type Mode = 'login' | 'register' | 'check-email';
 
@@ -283,6 +284,10 @@ export const AuthView: React.FC<AuthViewProps> = ({ onAuthenticated, verifiedSta
               </form>
             </>
           )}
+        </div>
+
+        <div className="mt-4 text-center">
+          <VersionBadge />
         </div>
       </div>
     </div>
