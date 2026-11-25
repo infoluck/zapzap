@@ -47,5 +47,6 @@ Config comes from `.env` (see `.env.example`): `DATABASE_URL`, `APP_URL`, `JWT_S
 - The raw QR text (`2@...`) is a pairing credential. Render it in the browser (`qrcode` lib in `ConnectionView`); never send it to an external QR service.
 
 - Never call `POST /instance/connect` from a `setInterval` or an auto-running `useEffect`. It exhausted the Evolution server's Postgres pool (`SQLSTATE 53300`). Poll with `GET /instance/status` and call connect only when the user clicks.
+- The QR code lives only in `ConnectionView` state. Never put it in the session object that `App` persists (it is a pairing credential and used to be written to the DB and LocalStorage on every poll). Anything read by the `setInterval` in `ConnectionView` must come through refs (`checkRef`, `sessionRef`, `pollingRef`, `generatingRef`): a stale closure once froze the overlap guard. The "Diagnóstico" button on the Conexão screen shows `logDiag` events from `whatsappGateway.ts` (requests/answers/state changes, never keys or QR contents): use it first when a connection misbehaves.
 - Never put keys, phone numbers or real contacts in `src/`. Frontend JS is public.
 - Styling uses Tailwind classes only. Use inline `style` only for dynamic values such as a profile's hex color.

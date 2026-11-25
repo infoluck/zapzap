@@ -58,7 +58,67 @@ interface EvoResponse {
   error?: string;
 }
 
+// ---------------------------------------------------------------------------
+// Diagnóstico: registro curto do que o app fez e do que a Evolution respondeu.
+// Nunca guarda a chave, o conteúdo do QR Code nem nomes de contas. Aparece no painel "Diagnóstico da conexão".
+// ---------------------------------------------------------------------------
+export interface DiagEvent {
+  id: number;
+  time: string;
+  kind: 'requisição' | 'estado' | 'erro' | 'info';
+  text: string;
+}
+const MAX_DIAG_EVENTS = 80;
+let diagSeq = 0;
+const diagBuffer: DiagEvent[] = [];
+const diagListeners = new Set<() => void>();
+
+export function logDiag(kind: DiagEvent['kind'], text: string) {
+  diagBuffer.push({ id: ++diagSeq, time: new Date().toLocaleTimeString('pt-BR'), kind, text });
+  if (diagBuffer.length > MAX_DIAG_EVENTS) diagBuffer.shift();
+  diagListeners.forEach((fn) => fn());
+}
+export const getDiagnostics = (): DiagEvent[] => diagBuffer.slice();
+export function clearDiagnostics() {
+  diagBuffer.length = 0;
+  diagListeners.forEach((fn) => fn());
+}
+export function subscribeDiagnostics(fn: () => void): () => void {
+  diagListeners.add(fn);
+  return () => {
+    diagListeners.delete(fn);
+  };
+}
+
+function summarizeCall(url: string, method: string, r: EvoResponse): string {
+  let path = url;
+  try {
+    path = new URL(url, 'http://x').pathname;
+  } catch {
+    // keep as is
+  }
+  const parts = [`${method} ${path} → ${r.status || 'sem resposta'}`];
+  const d = r.json?.data ?? r.json;
+  if (r.ok && d && typeof d === 'object') {
+    if (typeof d.LoggedIn === 'boolean' || typeof d.Connected === 'boolean') {
+      parts.push(`Connected=${d.Connected} LoggedIn=${d.LoggedIn}`);
+    } else if (typeof r.json?.instance?.state === 'string') {
+      parts.push(`state=${r.json.instance.state}`);
+    }
+  }
+  if (r.ok && path.endsWith('/qr')) parts.push(extractQr(r).qr ? 'QR presente' : 'sem QR no corpo');
+  if (r.error) parts.push(r.error);
+  else if (!r.ok && r.text) parts.push(r.text.replace(/\s+/g, ' ').slice(0, 90));
+  return parts.join(' | ');
+}
+
 async function evoCall(url: string, method = 'GET', payload?: unknown): Promise<EvoResponse> {
+  const result = await evoCallRaw(url, method, payload);
+  logDiag(result.ok ? 'requisição' : 'erro', summarizeCall(url, method, result));
+  return result;
+}
+
+async function evoCallRaw(url: string, method = 'GET', payload?: unknown): Promise<EvoResponse> {
   let res: Response;
   try {
     res = await fetch('/api/whatsapp-proxy', {
@@ -178,7 +238,14 @@ export const whatsappGatewayService = {
   /**
    * Checks the connection state and retrieves QR code if disconnected
    */
-  async checkConnectionState(config: GatewayConfig): Promise<GatewayConnectionResult> {
+  /**
+   * Consulta o estado da conexão (somente leitura). Com `statusOnly` faz UMA requisição (só o status), sem buscar o QR:
+   * usada na consulta rápida enquanto o QR está na tela, esperando a leitura.
+   */
+  async checkConnectionState(
+    config: GatewayConfig,
+    opts: { statusOnly?: boolean } = {}
+  ): Promise<GatewayConnectionResult> {
     if (config.provider === 'simulator') {
       return {
         status: 'connected',
@@ -221,6 +288,7 @@ export const whatsappGatewayService = {
           if (st.ok) {
             detectedModes.set(name, 'go');
             if (isLoggedIn(st.json)) return connected(st.json);
+            if (opts.statusOnly) return { status: 'connecting' };
 
             // Ainda sem login: se já existe um QR, mostra (leitura apenas)
             const qrRes = await evoCall(`${baseUrl}/instance/qr`);
@@ -248,6 +316,7 @@ export const whatsappGatewayService = {
         if (cs.ok) {
           detectedModes.set(name, 'v2');
           if (isLoggedIn(cs.json)) return connected(cs.json);
+          if (opts.statusOnly) return { status: 'connecting' };
           return { status: 'disconnected', message: 'Instância desconectada. Clique em "Gerar QR Code" para conectar.' };
         }
         detectedModes.delete(name);

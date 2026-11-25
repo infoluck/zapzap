@@ -51,6 +51,10 @@ Ao assumir este projeto, observe rigorosamente as seguintes diretrizes para mant
 - Compare o `commit` com o do GitHub (`git log -1 --format=%h`) ou com o resumo da execução do pipeline em Actions. Se forem iguais, o deploy funcionou.
 - O arquivo `VERSION` só muda quando alguém o edita; o que prova um deploy novo é o `commit`/`builtAt`, injetados pelo pipeline (`GIT_SHA`/`BUILD_TIME` → `APP_COMMIT`/`APP_BUILT_AT`). Se o navegador ainda tiver o JavaScript antigo, o selo fica âmbar ("Nova versão publicada — recarregar").
 
+### 2.1.0b. Diagnóstico da conexão do WhatsApp
+- Na tela de Conexão, o botão **Diagnóstico** abre um registro (mais novo primeiro) do que o app fez e do que a Evolution respondeu: cada requisição com o HTTP, `Connected`/`LoggedIn`, se havia QR e as mudanças de estado ("Sessão: CONECTADA", etc.). Há "Copiar tudo" para enviar a quem for ajudar. Nunca contém a chave nem o conteúdo do QR.
+- Enquanto o QR está na tela o app consulta só o status a cada 4 s (1 requisição) e renova a imagem do QR a cada 16 s; sem QR, consulta a cada 12 s. Depois de conectado, as consultas param.
+
 ### 2.1.1. Banco de Dados (Prisma)
 - Configure `DATABASE_URL` no `.env` (veja `.env.example`).
 - Aplicar migrations em dev: `npm run db:migrate`; em produção: `npm run db:deploy`.

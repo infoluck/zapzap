@@ -21,13 +21,29 @@ import {
   Radio,
   Eye,
   EyeOff,
-  Info
+  Info,
+  Activity
 } from 'lucide-react';
 import { WhatsAppSession, GatewayConfig, GatewayProvider } from '../types';
-import { whatsappGatewayService } from '../lib/whatsappGateway';
+import { whatsappGatewayService, logDiag, GatewayConnectionResult } from '../lib/whatsappGateway';
+import { ConnectionDiagnostics } from './ConnectionDiagnostics';
 import { ConnectionSettings, ConnectionInfo } from './ConnectionSettings';
 
 export type { ConnectionInfo };
+
+/** Converte o QR recebido (imagem pronta ou texto "2@...") em uma imagem para a tela. O QR nunca sai do navegador. */
+async function toQrImage(raw: string): Promise<string> {
+  const uri = raw.trim();
+  if (uri.startsWith('data:image')) return uri;
+  if (uri.startsWith('2@') || uri.startsWith('https://wa.me') || (!uri.startsWith('http') && uri.length < 500)) {
+    try {
+      return await QRCode.toDataURL(uri, { width: 256, margin: 1 });
+    } catch {
+      return uri;
+    }
+  }
+  return uri.startsWith('http') ? uri : `data:image/png;base64,${uri}`;
+}
 
 interface ConnectionViewProps {
   session: WhatsAppSession;
@@ -55,6 +71,7 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
   onConnectionChanged,
 }) => {
   const [showSettings, setShowSettings] = useState(false);
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
   const configured = Boolean(connection?.configured);
   const [connectMethod, setConnectMethod] = useState<'qr' | 'pairing_code'>('qr');
   
@@ -72,155 +89,138 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
   const [receivedPairingCode, setReceivedPairingCode] = useState<string | null>(null);
   const [autoSync, setAutoSync] = useState<boolean>(true);
 
-  // Sync state from real gateway (read-only query, does not spam /connect)
-  const checkRealConnection = async (isManualCheck = false) => {
-    if ((isLoading || isGeneratingQr) && !isManualCheck) return;
-    setIsLoading(true);
-    setErrorMessage(null);
+  // ---------------------------------------------------------------------------------------------
+  // Controle da conexão.
+  // Duas regras que evitam estados incoerentes:
+  //  1) Nada que o setInterval lê pode vir de um render antigo (por isso as funções são chamadas por refs
+  //     que sempre apontam para a versão mais recente).
+  //  2) Só um fluxo por vez: a consulta periódica não roda enquanto o QR está sendo gerado nem enquanto
+  //     outra consulta está em andamento (refs, e não state, para o valor nunca ficar "congelado").
+  // ---------------------------------------------------------------------------------------------
+  const pollingRef = useRef(false);
+  const generatingRef = useRef(false); // evita dois fluxos de QR ao mesmo tempo (duplo clique)
+  const sessionRef = useRef<WhatsAppSession>(session);
+  sessionRef.current = session;
+  const checkRef = useRef<(manual?: boolean, statusOnly?: boolean) => Promise<void>>(async () => {});
 
-    try {
-      if (localConfig.provider === 'simulator') {
-        // Generate simulated QR
-        const randomHash = Math.random().toString(36).substring(2, 15);
-        const mockData = `2@${randomHash},${Date.now()}`;
-        const dataUrl = await QRCode.toDataURL(mockData, {
-          width: 256,
-          margin: 1,
-          color: { dark: '#0f172a', light: '#ffffff' },
-        });
-        setQrCodeDataUri(dataUrl);
-        setQrCountdown(35);
-        setIsLoading(false);
-        return;
-      }
+  const disconnectedSession = (): WhatsAppSession => ({
+    status: 'disconnected',
+    qrCodeData: null, // o QR vive só na tela: é uma credencial de pareamento e não deve ser gravado
+    pairingCode: null,
+    phoneNumber: null,
+    pushName: null,
+    platform: 'WhatsApp Web',
+    batteryLevel: 0,
+    connectedAt: null,
+    instanceId: localConfig.instanceName,
+    gatewayProvider: localConfig.provider,
+  });
 
-      // Query real Gateway (Evolution API, Z-API, etc.)
-      const res = await whatsappGatewayService.checkConnectionState(localConfig);
-
-      if (res.status === 'connected') {
-        const updated: WhatsAppSession = {
-          status: 'connected',
-          qrCodeData: null,
-          pairingCode: null,
-          phoneNumber: res.phoneNumber || session.phoneNumber || 'Conectado',
-          pushName: res.pushName || 'WhatsApp Real',
-          platform: res.platform || 'WhatsApp Web Gateway',
-          batteryLevel: res.battery || 95,
-          connectedAt: session.connectedAt || new Date().toISOString(),
-          instanceId: localConfig.instanceName,
-          gatewayProvider: localConfig.provider,
-          lastSyncAt: new Date().toISOString(),
-          error: undefined,
-        };
-        onUpdateSession(updated);
-        setErrorMessage(null);
-      } else if (res.status === 'qr_ready' && res.qrCodeBase64) {
-        let uri = res.qrCodeBase64.trim();
-        if (!uri.startsWith('data:image')) {
-          if (uri.startsWith('2@') || uri.startsWith('https://wa.me') || (!uri.startsWith('http') && uri.length < 500)) {
-            try {
-              uri = await QRCode.toDataURL(uri, { width: 256, margin: 1 });
-            } catch {
-              // fallback
-            }
-          } else if (!uri.startsWith('http')) {
-            uri = `data:image/png;base64,${uri}`;
-          }
-        }
-        setQrCodeDataUri(uri);
-        setQrCountdown(35);
-        if (res.pairingCode) {
-          setReceivedPairingCode(res.pairingCode);
-        }
-        onUpdateSession({
-          ...session,
-          status: 'disconnected',
-          qrCodeData: uri,
-          pairingCode: res.pairingCode || null,
-        });
-      } else {
-        if (res.message) {
-          setErrorMessage(res.message);
-        }
-      }
-    } catch (err: any) {
-      setErrorMessage(err.message || 'Erro ao consultar status da conexão.');
-    } finally {
-      setIsLoading(false);
+  /** Marca a sessão como desconectada UMA vez (sem regravar a cada consulta e sem sobras de uma conexão antiga). */
+  const markDisconnected = () => {
+    const cur = sessionRef.current;
+    if (cur.status !== 'disconnected' || cur.pushName || cur.phoneNumber || cur.connectedAt || cur.qrCodeData) {
+      logDiag('estado', 'Sessão: desconectada (aguardando leitura do QR Code)');
+      onUpdateSession(disconnectedSession());
     }
   };
 
-  // Explicitly generate fresh QR Code by triggering connect + polling qr
-  const generatingRef = useRef(false); // evita dois fluxos de QR ao mesmo tempo (duplo clique)
+  const applyConnected = (res: GatewayConnectionResult, origin: string) => {
+    const cur = sessionRef.current;
+    if (cur.status !== 'connected') logDiag('estado', `Sessão: CONECTADA (${origin})`);
+    setQrCodeDataUri('');
+    setReceivedPairingCode(null);
+    onUpdateSession({
+      status: 'connected',
+      qrCodeData: null,
+      pairingCode: null,
+      phoneNumber: res.phoneNumber || cur.phoneNumber || 'Conectado',
+      pushName: res.pushName || 'WhatsApp Real',
+      platform: res.platform || 'WhatsApp Web Gateway',
+      batteryLevel: res.battery || 100,
+      connectedAt: cur.status === 'connected' && cur.connectedAt ? cur.connectedAt : new Date().toISOString(),
+      instanceId: localConfig.instanceName,
+      gatewayProvider: localConfig.provider,
+      lastSyncAt: new Date().toISOString(),
+      error: undefined,
+    });
+    setErrorMessage(null);
+  };
+
+  const applyQr = async (res: GatewayConnectionResult) => {
+    const uri = await toQrImage(res.qrCodeBase64 as string);
+    setQrCodeDataUri(uri);
+    setQrCountdown(35);
+    if (res.pairingCode) setReceivedPairingCode(res.pairingCode);
+    markDisconnected();
+  };
+
+  const simulatedQr = async () => {
+    const mockData = `2@${Math.random().toString(36).substring(2, 15)},${Date.now()}`;
+    setQrCodeDataUri(
+      await QRCode.toDataURL(mockData, { width: 256, margin: 1, color: { dark: '#0f172a', light: '#ffffff' } })
+    );
+    setQrCountdown(35);
+  };
+
+  // Consulta o estado real na Evolution (somente leitura: nunca chama /instance/connect)
+  const checkRealConnection = async (isManualCheck = false, statusOnly = false) => {
+    if (!isManualCheck && (pollingRef.current || generatingRef.current)) return;
+    pollingRef.current = true;
+    if (!statusOnly) {
+      setIsLoading(true);
+      setErrorMessage(null);
+    }
+
+    try {
+      if (localConfig.provider === 'simulator') {
+        await simulatedQr();
+        return;
+      }
+
+      const res = await whatsappGatewayService.checkConnectionState(localConfig, { statusOnly });
+      if (res.status === 'connected') {
+        applyConnected(res, isManualCheck ? 'verificação manual' : 'consulta periódica');
+      } else if (res.status === 'qr_ready' && res.qrCodeBase64) {
+        await applyQr(res);
+      } else if (res.status !== 'connecting' && res.message) {
+        setErrorMessage(res.message);
+      }
+    } catch (err: any) {
+      logDiag('erro', err.message || 'Erro ao consultar status da conexão.');
+      setErrorMessage(err.message || 'Erro ao consultar status da conexão.');
+    } finally {
+      pollingRef.current = false;
+      if (!statusOnly) setIsLoading(false);
+    }
+  };
+  checkRef.current = checkRealConnection;
+
+  // Gera um QR novo (única ação que pode chamar /instance/connect, e só por clique do usuário)
   const handleGenerateFreshQr = async () => {
     if (generatingRef.current) return;
     generatingRef.current = true;
     setIsGeneratingQr(true);
     setIsLoading(true);
     setErrorMessage(null);
+    logDiag('info', 'Gerando QR Code (ação do usuário)');
 
     try {
       if (localConfig.provider === 'simulator') {
-        const randomHash = Math.random().toString(36).substring(2, 15);
-        const mockData = `2@${randomHash},${Date.now()}`;
-        const dataUrl = await QRCode.toDataURL(mockData, {
-          width: 256,
-          margin: 1,
-          color: { dark: '#0f172a', light: '#ffffff' },
-        });
-        setQrCodeDataUri(dataUrl);
-        setQrCountdown(35);
+        await simulatedQr();
         return;
       }
 
       const res = await whatsappGatewayService.requestQrCode(localConfig);
-
       if (res.status === 'connected') {
-        const updated: WhatsAppSession = {
-          status: 'connected',
-          qrCodeData: null,
-          pairingCode: null,
-          phoneNumber: res.phoneNumber || 'Conectado',
-          pushName: res.pushName || 'WhatsApp Real',
-          platform: res.platform || 'WhatsApp Web Gateway',
-          batteryLevel: 100,
-          connectedAt: new Date().toISOString(),
-          instanceId: localConfig.instanceName,
-          gatewayProvider: localConfig.provider,
-          lastSyncAt: new Date().toISOString(),
-        };
-        onUpdateSession(updated);
-        setErrorMessage(null);
+        applyConnected(res, 'ao gerar o QR Code');
       } else if (res.status === 'qr_ready' && res.qrCodeBase64) {
-        let uri = res.qrCodeBase64.trim();
-        if (!uri.startsWith('data:image')) {
-          if (uri.startsWith('2@') || uri.startsWith('https://wa.me') || (!uri.startsWith('http') && uri.length < 500)) {
-            try {
-              uri = await QRCode.toDataURL(uri, { width: 256, margin: 1 });
-            } catch {
-              // ignore
-            }
-          } else if (!uri.startsWith('http')) {
-            uri = `data:image/png;base64,${uri}`;
-          }
-        }
-        setQrCodeDataUri(uri);
-        setQrCountdown(35);
-        if (res.pairingCode) {
-          setReceivedPairingCode(res.pairingCode);
-        }
-        onUpdateSession({
-          ...session,
-          status: 'disconnected',
-          qrCodeData: uri,
-          pairingCode: res.pairingCode || null,
-        });
-      } else {
-        if (res.message) {
-          setErrorMessage(res.message);
-        }
+        await applyQr(res);
+      } else if (res.message) {
+        setErrorMessage(res.message);
       }
     } catch (err: any) {
+      logDiag('erro', err.message || 'Erro ao gerar QR Code.');
       setErrorMessage(err.message || 'Erro ao gerar QR Code.');
     } finally {
       generatingRef.current = false;
@@ -229,23 +229,25 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
     }
   };
 
-  // Initial load
+  // Primeira consulta, quando a conexão do usuário já está carregada
   useEffect(() => {
-    if (session.status !== 'connected') {
-      checkRealConnection();
-    }
-  }, [localConfig.provider, localConfig.baseUrl, localConfig.instanceName]);
+    if (configured && session.status !== 'connected') checkRef.current();
+  }, [configured, localConfig.provider, localConfig.instanceName]);
 
-  // Polling loop when disconnected to detect QR scan automatically on real gateway (read-only query)
+  // Consulta periódica enquanto desconectado, para perceber a leitura do QR sozinho.
+  // Com o QR na tela: olha só o status a cada 4 s (1 requisição) e renova a imagem do QR a cada 4ª vez.
+  const hasQr = Boolean(qrCodeDataUri);
   useEffect(() => {
-    if (session.status === 'connected' || !autoSync || localConfig.provider === 'simulator') return;
+    if (!configured || session.status === 'connected' || !autoSync || localConfig.provider === 'simulator') return;
 
+    let tick = 0;
     const interval = setInterval(() => {
-      checkRealConnection();
-    }, 12000); // Check status every 12 seconds
+      tick++;
+      checkRef.current(false, hasQr && tick % 4 !== 0);
+    }, hasQr ? 4000 : 12000);
 
     return () => clearInterval(interval);
-  }, [session.status, autoSync, localConfig]);
+  }, [configured, session.status, autoSync, localConfig.provider, hasQr]);
 
   // QR countdown ticker
   useEffect(() => {
@@ -432,12 +434,30 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
                 {showSettings ? 'Voltar para Conexão' : 'Configurar conexão'}
               </button>
             )}
+
+            {configured && (
+              <button
+                id="btn-toggle-diagnostics"
+                onClick={() => setShowDiagnostics((v) => !v)}
+                aria-pressed={showDiagnostics}
+                className={`inline-flex items-center justify-center gap-2 px-4 py-2 border rounded-lg text-sm font-medium transition cursor-pointer ${
+                  showDiagnostics
+                    ? 'bg-emerald-50 border-emerald-300 text-emerald-700'
+                    : 'bg-white border-gray-300 text-gray-700 hover:bg-gray-50'
+                }`}
+              >
+                <Activity className="w-4 h-4" />
+                Diagnóstico
+              </button>
+            )}
           </div>
         </div>
       </div>
 
 
       {/* Main Connection Screen (QR Code / Pairing Code) */}
+      {configured && showDiagnostics && <ConnectionDiagnostics onClose={() => setShowDiagnostics(false)} />}
+
       {/* Settings form: shown automatically for accounts that have no connection yet */}
       {connection && (!configured || showSettings) && (
         <>
@@ -859,6 +879,7 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
           )}
         </>
       )}
+
     </div>
   );
 };
