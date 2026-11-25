@@ -57,21 +57,28 @@ function detectConnectedState(payload: any): boolean {
     payload?.isConnected,
     payload?.status,
     payload?.state,
+    payload?.connectionStatus,
     payload?.data?.LoggedIn,
     payload?.data?.loggedIn,
     payload?.data?.connected,
     payload?.data?.Connected,
     payload?.data?.state,
     payload?.data?.status,
+    payload?.data?.connectionStatus,
     payload?.instance?.state,
     payload?.instance?.status,
     payload?.instance?.loggedIn,
     payload?.instance?.connected,
+    payload?.instance?.connectionStatus,
   ];
 
   return candidates.some((value) => {
     if (typeof value === 'boolean') return value;
-    if (typeof value === 'string') return ['open', 'connected', 'online', 'loggedin', 'true'].includes(value.toLowerCase());
+    if (typeof value === 'string') {
+      const normalized = value.trim().toLowerCase();
+      if (['open', 'connected', 'online', 'loggedin', 'true'].includes(normalized)) return true;
+      if (normalized.includes('connected') || normalized.includes('loggedin') || normalized.includes('open')) return true;
+    }
     return false;
   });
 }
@@ -379,214 +386,71 @@ export const whatsappGatewayService = {
         }
 
         // =========================================================================
-        // CHECK 2: Multi-instance routes (/instance/connectionState/:id and /instance/connect/:id)
+        // CHECK 2: Read-only status polling only.
+        // Never trigger /instance/connect here; that must happen only when the user
+        // clicks "Gerar QR Code" / "Conectar". Auto-connect in a polling loop can
+        // exhaust the Evolution server PostgreSQL pool and break QR handshaking.
         // =========================================================================
-        let existingInstances: string[] = [];
-        try {
-          const listRes = await fetchEvo(`${baseUrl}/instance/fetchInstances`, {
-            headers: evoHeaders,
-          });
-          if (listRes.ok) {
-            const listData = await listRes.json().catch(() => null);
-            let list: any[] = [];
-            if (Array.isArray(listData)) {
-              list = listData;
-            } else if (Array.isArray(listData?.instances)) {
-              list = listData.instances;
-            } else if (Array.isArray(listData?.data)) {
-              list = listData.data;
-            } else if (Array.isArray(listData?.result)) {
-              list = listData.result;
-            } else if (listData && typeof listData === 'object') {
-              list = Object.values(listData).filter((v: any) => typeof v === 'object');
-            }
-
-            existingInstances = list
-              .map((it: any) =>
-                it?.instance?.instanceName ||
-                it?.instanceName ||
-                it?.name ||
-                it?.instance?.name ||
-                it?.id ||
-                it?.instance?.id
-              )
-              .filter(Boolean);
-          }
-        } catch {
-          // non-fatal
-        }
-
-        // Check if an instance with exact or case-insensitive name exists
         const cleanTarget = config.instanceName.trim();
-        const matchedInstance = existingInstances.find(
-          (name) =>
-            name.toLowerCase() === cleanTarget.toLowerCase() ||
-            name.toLowerCase().replace(/[^a-z0-9]/g, '') === cleanTarget.toLowerCase().replace(/[^a-z0-9]/g, '')
-        );
-        const targetInstance = matchedInstance || cleanTarget;
+        const targetInstance = cleanTarget;
         const encodedTarget = encodeURIComponent(targetInstance);
 
-        // Check connection state for the instance
-        let stateRes = await fetchEvo(`${baseUrl}/instance/connectionState/${encodedTarget}`, {
-          method: 'GET',
-        });
+        const statusCandidates = [
+          `${baseUrl}/instance/status`,
+          ...(targetInstance ? [`${baseUrl}/instance/connectionState/${encodedTarget}`] : []),
+        ];
 
-        // If connectionState is not ok (e.g. 404 or 401/403), try /instance/connect/:id directly
-        // We do NOT auto-create because the user's instance already exists
-        if (!stateRes.ok) {
-          const tryConnectRes = await fetchEvo(`${baseUrl}/instance/connect/${encodedTarget}`, {
-            method: 'GET',
-          });
-          if (tryConnectRes.ok) {
-            stateRes = tryConnectRes;
-          }
-        }
+        for (const statusUrl of statusCandidates) {
+          try {
+            const stateRes = await fetchEvo(statusUrl, { method: 'GET' });
+            if (!stateRes.ok) continue;
 
-        if (stateRes.status === 401 || stateRes.status === 403) {
-          throw new Error(
-            'Chave de API inválida (Erro 401/403 na Evolution API). Verifique se a variável AUTHENTICATION_API_KEY no painel do Easypanel corresponde exatamente à Chave de API preenchida no sistema.'
-          );
-        }
+            const stateData = await stateRes.json().catch(() => ({}));
+            const stateQrBase64 =
+              stateData?.data?.qrcode ||
+              stateData?.data?.code ||
+              stateData?.data?.base64 ||
+              stateData?.base64 ||
+              stateData?.qrcode?.base64 ||
+              stateData?.code ||
+              stateData?.qrcode?.code ||
+              stateData?.hash?.qrcode ||
+              stateData?.instance?.qrcode?.base64 ||
+              (typeof stateData?.qrcode === 'string' ? stateData.qrcode : null) ||
+              (typeof stateData === 'string' ? stateData : null);
 
-        if (stateRes.ok) {
-          const stateData = await stateRes.json();
-
-          // Check if stateData already returned the QR Code (common in /instance/connect)
-          const stateQrBase64 =
-            stateData?.data?.qrcode ||
-            stateData?.data?.code ||
-            stateData?.data?.base64 ||
-            stateData?.base64 ||
-            stateData?.qrcode?.base64 ||
-            stateData?.code ||
-            stateData?.qrcode?.code ||
-            stateData?.hash?.qrcode ||
-            stateData?.instance?.qrcode?.base64 ||
-            (typeof stateData?.qrcode === 'string' ? stateData.qrcode : null) ||
-            (typeof stateData === 'string' ? stateData : null);
-
-          if (stateQrBase64 && typeof stateQrBase64 === 'string' && stateQrBase64.length > 50) {
-            let finalQr = stateQrBase64.trim();
-            if (finalQr.startsWith('iVBORw0KGgo')) {
-              finalQr = `data:image/png;base64,${finalQr}`;
-            } else if (!finalQr.startsWith('data:image') && !finalQr.startsWith('http')) {
-              finalQr = `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(finalQr)}`;
-            }
-            return {
-              status: 'qr_ready',
-              qrCodeBase64: finalQr,
-              pairingCode: stateData?.pairingCode || stateData?.data?.pairingCode || null,
-              message: 'QR Code recebido da Evolution API.',
-            };
-          }
-
-          // Evolution returns state: "open" | "close" | "connecting"
-          const stateStr =
-            stateData?.instance?.state ||
-            stateData?.state ||
-            stateData?.connectionStatus ||
-            '';
-
-          if (stateStr === 'open' || stateStr === 'connected') {
-            // Connected! Fetch instance details if available
-            let phone: string | null = null;
-            let pushName: string | null = null;
-
-            try {
-              const infoRes = await fetchEvo(`${baseUrl}/instance/fetchInstances?instanceName=${encodedTarget}`);
-              if (infoRes.ok) {
-                const infoData = await infoRes.json();
-                const target = Array.isArray(infoData) ? infoData[0] : infoData;
-                phone = target?.owner || target?.profilePictureUrl || null;
-                pushName = target?.profileName || null;
+            if (stateQrBase64 && typeof stateQrBase64 === 'string' && stateQrBase64.length > 50) {
+              let finalQr = stateQrBase64.trim();
+              if (finalQr.startsWith('iVBORw0KGgo')) {
+                finalQr = `data:image/png;base64,${finalQr}`;
+              } else if (!finalQr.startsWith('data:image') && !finalQr.startsWith('http')) {
+                finalQr = `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(finalQr)}`;
               }
-            } catch {
-              // non-fatal
+              return {
+                status: 'qr_ready',
+                qrCodeBase64: finalQr,
+                pairingCode: stateData?.pairingCode || stateData?.data?.pairingCode || null,
+                message: 'QR Code disponível na Evolution API.',
+              };
             }
 
-            return {
-              status: 'connected',
-              phoneNumber: phone || `Instância: ${config.instanceName}`,
-              pushName: pushName || 'Evolution API Conectada',
-              platform: 'WhatsApp Web (Evolution API)',
-              battery: 100,
-            };
-          }
-        }
-
-        // If disconnected or connecting, fetch QR Code
-        let qrRes = await fetchEvo(`${baseUrl}/instance/connect/${encodedTarget}`, {
-          method: 'GET',
-        });
-
-        // If /instance/connect returned 404, try alternative endpoints used across Evolution API versions
-        if (qrRes.status === 404) {
-          const altEndpoints = [
-            `${baseUrl}/instance/qrcode/${encodedTarget}`,
-            `${baseUrl}/instance/connect/${cleanTarget}`,
-          ];
-          for (const altUrl of altEndpoints) {
-            try {
-              const altRes = await fetchEvo(altUrl, { method: 'GET' });
-              if (altRes.ok || altRes.status !== 404) {
-                qrRes = altRes;
-                break;
-              }
-            } catch {
-              // try next
+            if (detectConnectedState(stateData)) {
+              return {
+                status: 'connected',
+                phoneNumber: stateData?.data?.Phone || stateData?.phone || stateData?.name || `Instância: ${config.instanceName}`,
+                pushName: stateData?.data?.Name || stateData?.name || 'Evolution API Conectada',
+                platform: 'WhatsApp Web (Evolution API)',
+                battery: 100,
+              };
             }
+          } catch {
+            // ignore and continue to the next status endpoint
           }
-        }
-
-        if (qrRes.ok) {
-          const qrData = await qrRes.json();
-          const base64 =
-            qrData?.data?.qrcode ||
-            qrData?.data?.code ||
-            qrData?.data?.base64 ||
-            qrData?.base64 ||
-            qrData?.qrcode?.base64 ||
-            qrData?.code ||
-            qrData?.qrcode?.code ||
-            qrData?.hash?.qrcode ||
-            qrData?.instance?.qrcode?.base64 ||
-            (typeof qrData?.qrcode === 'string' ? qrData.qrcode : null) ||
-            (typeof qrData === 'string' ? qrData : null);
-          const pairingCode = qrData?.pairingCode || qrData?.data?.pairingCode || null;
-
-          if (base64) {
-            let finalQr = base64.trim();
-            if (finalQr.startsWith('iVBORw0KGgo')) {
-              finalQr = `data:image/png;base64,${finalQr}`;
-            } else if (!finalQr.startsWith('data:image') && !finalQr.startsWith('http')) {
-              finalQr = `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(finalQr)}`;
-            }
-            return {
-              status: 'qr_ready',
-              qrCodeBase64: finalQr,
-              pairingCode: pairingCode,
-              message: 'QR Code recebido da Evolution API.',
-            };
-          }
-        }
-
-        if (qrRes.status === 404) {
-          const foundInfo = existingInstances.length > 0
-            ? ` Instâncias detectadas ativas no seu servidor: [${existingInstances.join(', ')}]. Digite o nome correspondente em "Nome da Instância".`
-            : ` Nenhuma instância ativa foi retornada pelo servidor Evolution API (verifique se a instância "${config.instanceName}" foi criada no painel e se a URL e Token estão corretos).`;
-          throw new Error(
-            `A instância "${config.instanceName}" não foi encontrada no servidor (Erro 404).${foundInfo}`
-          );
-        }
-
-        if (!qrRes.ok) {
-          const errText = await qrRes.text();
-          throw new Error(`Erro Evolution API (${qrRes.status}): ${errText}`);
         }
 
         return {
           status: 'disconnected',
-          message: 'Instância desconectada. Solicite novo QR Code.',
+          message: 'Instância desconectada. Clique em "Gerar QR Code" para conectar.',
         };
       }
 
@@ -1551,10 +1415,10 @@ export const whatsappGatewayService = {
     try {
       if (config.provider === 'evolution') {
         const connectCandidates = [
-          ...(encodedTarget ? [{ method: 'GET', url: `${baseUrl}/instance/connect/${encodedTarget}` }] : []),
-          { method: 'GET', url: `${baseUrl}/instance/connect` },
           ...(encodedTarget ? [{ method: 'POST', url: `${baseUrl}/instance/connect/${encodedTarget}` }] : []),
           { method: 'POST', url: `${baseUrl}/instance/connect` },
+          ...(encodedTarget ? [{ method: 'GET', url: `${baseUrl}/instance/connect/${encodedTarget}` }] : []),
+          { method: 'GET', url: `${baseUrl}/instance/connect` },
         ];
 
         for (const connect of connectCandidates) {
