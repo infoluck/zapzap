@@ -121,10 +121,17 @@ export function generateMergedMessage(
   text = resolveVariables(text, contact, profileName);
   appliedTechniques.push('Variáveis personalizadas injetadas');
 
-  // 4. Inject Invisible Zero-Width Hash Obfuscation
+  // 4. Caracteres invisíveis (desligado por padrão: tenta driblar a detecção de mensagens repetidas do
+  //    WhatsApp, o que vai contra as políticas deles, e pode quebrar links e telefones)
   if (settings?.enableZeroWidthNoise) {
     text = injectZeroWidthNoise(text);
-    appliedTechniques.push('Ofuscação de hash invisível (Anti-Algoritmo)');
+    appliedTechniques.push('Caracteres invisíveis (não recomendado)');
+  }
+
+  // 5. Rodapé para o destinatário sair da lista. Vem depois do ruído para ficar sempre legível.
+  if (settings?.appendOptOutFooter && settings.optOutFooterText?.trim()) {
+    text = `${text}\n\n${settings.optOutFooterText.trim()}`;
+    appliedTechniques.push('Rodapé para sair da lista');
   }
 
   return {

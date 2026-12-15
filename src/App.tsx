@@ -15,7 +15,7 @@ import {
   WhatsAppChat,
   ChatMessage
 } from './types';
-import { storage } from './lib/storage';
+import { storage, normalizeAntiBan } from './lib/storage';
 import { apiClient } from './lib/apiClient';
 import { whatsappGatewayService } from './lib/whatsappGateway';
 import { Header, ActiveTab } from './components/Header';
@@ -149,8 +149,11 @@ function MainApp({ user, onLogout }: { user: AuthUser; onLogout: () => void }) {
         setCampaigns(dbCampaigns);
         storage.saveCampaigns(dbCampaigns);
         if (dbAntiBan) {
-          setAntiBanSettings(dbAntiBan);
-          storage.saveAntiBanSettings(dbAntiBan);
+          const settings = normalizeAntiBan(dbAntiBan);
+          setAntiBanSettings(settings);
+          storage.saveAntiBanSettings(settings);
+          // Primeira vez com os campos novos: grava no banco para a migração não se repetir
+          if (settings.settingsVersion !== dbAntiBan.settingsVersion) apiClient.saveSetting('anti_ban_settings', settings);
         }
 
         setIsDbConnected(true);
@@ -434,6 +437,8 @@ function MainApp({ user, onLogout }: { user: AuthUser; onLogout: () => void }) {
             templates={templates}
             campaigns={campaigns}
             antiBanSettings={antiBanSettings}
+            messages={messages}
+            onSaveContacts={handleSaveContacts}
             onSaveAntiBanSettings={handleSaveAntiBanSettings}
             onSaveCampaign={handleSaveCampaign}
             onNavigateToConnection={() => setActiveTab('conexao')}

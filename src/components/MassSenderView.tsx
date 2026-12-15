@@ -19,7 +19,9 @@ import {
   Users, 
   Zap,
   Info,
-  Check
+  Check,
+  UserX,
+  ShieldAlert
 } from 'lucide-react';
 import { 
   Contact, 
@@ -29,10 +31,23 @@ import {
   Campaign, 
   CampaignLogItem, 
   WhatsAppSession,
-  GatewayConfig
+  GatewayConfig,
+  ChatMessage
 } from '../types';
 import { generateMergedMessage, getRandomDelay } from '../lib/antiBanEngine';
 import { whatsappGatewayService } from '../lib/whatsappGateway';
+import { normalizeAntiBan } from '../lib/storage';
+import {
+  checkSendGate,
+  collectSendLogs,
+  consecutiveFailures,
+  detectOptOutIds,
+  effectiveDailyCap,
+  isOptedOut,
+  matchContactsByPhones,
+  countSends,
+  withOptOut,
+} from '../lib/sendSafety';
 
 interface MassSenderViewProps {
   session: WhatsAppSession;
@@ -42,6 +57,9 @@ interface MassSenderViewProps {
   templates: MessageTemplate[];
   campaigns: Campaign[];
   antiBanSettings: AntiBanSettings;
+  /** conversas recebidas: usadas para achar quem respondeu SAIR */
+  messages: Record<string, ChatMessage[]>;
+  onSaveContacts: (contacts: Contact[]) => void;
   onSaveAntiBanSettings: (settings: AntiBanSettings) => void;
   onSaveCampaign: (campaign: Campaign) => void;
   onNavigateToConnection: () => void;
@@ -57,6 +75,8 @@ export const MassSenderView: React.FC<MassSenderViewProps> = ({
   templates,
   campaigns,
   antiBanSettings,
+  messages,
+  onSaveContacts,
   onSaveAntiBanSettings,
   onSaveCampaign,
   onNavigateToConnection,
@@ -75,8 +95,6 @@ export const MassSenderView: React.FC<MassSenderViewProps> = ({
     `Disparo em Massa - ${new Date().toLocaleDateString('pt-BR')}`
   );
 
-  const [dispatchMode, setDispatchMode] = useState<'immediate' | 'scheduled'>('immediate');
-  const [scheduledDateTime, setScheduledDateTime] = useState<string>('');
   const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('asc');
   const [onlyPending, setOnlyPending] = useState<boolean>(true);
 
@@ -91,7 +109,49 @@ export const MassSenderView: React.FC<MassSenderViewProps> = ({
   const [minDelay, setMinDelay] = useState<number>(antiBanSettings.minDelaySeconds);
   const [maxDelay, setMaxDelay] = useState<number>(antiBanSettings.maxDelaySeconds);
   const [batchSize, setBatchSize] = useState<number>(antiBanSettings.batchSize);
-  const [batchPauseMinutes, setBatchPauseMinutes] = useState<number>(antiBanSettings.batchPauseMinutes);
+  // Limites e segurança
+  const safe = normalizeAntiBan(antiBanSettings);
+  const [batchPauseMinutes, setBatchPauseMinutes] = useState<number>(safe.batchPauseMinutes);
+  const [batchPauseMaxMinutes, setBatchPauseMaxMinutes] = useState<number>(safe.batchPauseMaxMinutes);
+  const [dailyLimit, setDailyLimit] = useState<number>(safe.dailyLimit);
+  const [hourlyLimit, setHourlyLimit] = useState<number>(safe.hourlyLimit);
+  const [warmupEnabled, setWarmupEnabled] = useState<boolean>(safe.warmupEnabled);
+  const [stopAfterFailures, setStopAfterFailures] = useState<number>(safe.stopAfterFailures);
+  const [sendWindowEnabled, setSendWindowEnabled] = useState<boolean>(safe.sendWindowEnabled);
+  const [sendWindowStart, setSendWindowStart] = useState<string>(safe.sendWindowStart);
+  const [sendWindowEnd, setSendWindowEnd] = useState<string>(safe.sendWindowEnd);
+  const [appendOptOutFooter, setAppendOptOutFooter] = useState<boolean>(safe.appendOptOutFooter);
+  const [optOutFooterText, setOptOutFooterText] = useState<string>(safe.optOutFooterText);
+
+  /** Todas as configurações de segurança juntas (é o que vai para o envio e para o histórico da campanha). */
+  const settingsNow: AntiBanSettings = {
+    ...safe,
+    enableMessageSpinning: enableSpinning,
+    enableSpintax,
+    enableZeroWidthNoise: enableZeroWidth,
+    minDelaySeconds: minDelay,
+    maxDelaySeconds: maxDelay,
+    batchSize,
+    batchPauseMinutes,
+    batchPauseMaxMinutes: Math.max(batchPauseMinutes, batchPauseMaxMinutes),
+    simulateTyping: true,
+    dailyLimit,
+    hourlyLimit,
+    warmupEnabled,
+    stopAfterFailures,
+    sendWindowEnabled,
+    sendWindowStart,
+    sendWindowEnd,
+    appendOptOutFooter,
+    optOutFooterText,
+  };
+
+  // Avisos e painel de quem pediu para sair
+  const [stopNotice, setStopNotice] = useState<{ title: string; text: string } | null>(null);
+  const [gateWait, setGateWait] = useState<string | null>(null);
+  const [showOptOutPanel, setShowOptOutPanel] = useState<boolean>(false);
+  const [optOutPaste, setOptOutPaste] = useState<string>('');
+  const [optOutMessage, setOptOutMessage] = useState<string | null>(null);
 
   // Active execution state
   const [isExecuting, setIsExecuting] = useState<boolean>(false);
@@ -105,6 +165,11 @@ export const MassSenderView: React.FC<MassSenderViewProps> = ({
   const isExecutingRef = useRef<boolean>(false);
   const isPausedRef = useRef<boolean>(false);
   const currentLogsRef = useRef<CampaignLogItem[]>([]);
+  // Sempre o histórico mais recente (o envio roda por muito tempo e não pode ler um valor velho)
+  const campaignsRef = useRef<Campaign[]>(campaigns);
+  campaignsRef.current = campaigns;
+  // Campanha que o próprio app pausou: não deve abrir o aviso "deseja retomar?" na mesma hora
+  const autoPausedIdRef = useRef<string | null>(null);
 
   // Update refs
   useEffect(() => {
@@ -121,12 +186,18 @@ export const MassSenderView: React.FC<MassSenderViewProps> = ({
 
   const targetContacts = useMemo(() => {
     if (!targetProfile) return [];
-    const profileContacts = contacts.filter((c) => c.profileIds.includes(targetProfile.id));
+    const profileContacts = contacts.filter((c) => c.profileIds.includes(targetProfile.id) && !isOptedOut(c));
     return [...profileContacts].sort((a, b) => {
       const compare = a.name.localeCompare(b.name, 'pt-BR', { sensitivity: 'base' });
       return sortDirection === 'asc' ? compare : -compare;
     });
   }, [contacts, targetProfile, sortDirection]);
+
+  // Quem pediu para sair nunca entra na fila
+  const optedOutContacts = useMemo(
+    () => (targetProfile ? contacts.filter((c) => c.profileIds.includes(targetProfile.id) && isOptedOut(c)) : []),
+    [contacts, targetProfile]
+  );
 
   const previousCampaignForProfile = useMemo(() => {
     if (!targetProfile) return null;
@@ -170,16 +241,7 @@ export const MassSenderView: React.FC<MassSenderViewProps> = ({
     totalContacts: targetContacts.length,
     sentCount: logs.filter((l) => l.status === 'success').length,
     failedCount: logs.filter((l) => l.status === 'failed').length,
-    antiBanSettings: {
-      enableMessageSpinning: enableSpinning,
-      enableSpintax,
-      enableZeroWidthNoise: enableZeroWidth,
-      minDelaySeconds: minDelay,
-      maxDelaySeconds: maxDelay,
-      batchSize,
-      batchPauseMinutes,
-      simulateTyping: true,
-    },
+    antiBanSettings: settingsNow,
     logs,
     createdAt: createdAtOverride ?? new Date().toISOString(),
   });
@@ -197,6 +259,7 @@ export const MassSenderView: React.FC<MassSenderViewProps> = ({
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())[0];
 
     if (!resumedCampaign) return;
+    if (resumedCampaign.id === autoPausedIdRef.current) return;
 
     const pendingContacts = getPendingContacts(resumedCampaign.logs);
     if (pendingContacts.length === 0) {
@@ -249,31 +312,42 @@ export const MassSenderView: React.FC<MassSenderViewProps> = ({
           selectedTemplates,
           contact,
           targetProfile?.name,
-          {
-            enableMessageSpinning: enableSpinning,
-            enableSpintax,
-            enableZeroWidthNoise: enableZeroWidth,
-          },
+          settingsNow,
           idx
         ),
       };
     });
-  }, [targetContacts, selectedTemplates, targetProfile, enableSpinning, enableSpintax, enableZeroWidth]);
+  }, [targetContacts, selectedTemplates, targetProfile, enableSpinning, enableSpintax, enableZeroWidth, appendOptOutFooter, optOutFooterText]);
 
   // Save anti-ban settings when changed
   const handleSaveSettings = () => {
-    const updated: AntiBanSettings = {
-      ...antiBanSettings,
-      enableMessageSpinning: enableSpinning,
-      enableSpintax,
-      enableZeroWidthNoise: enableZeroWidth,
-      minDelaySeconds: minDelay,
-      maxDelaySeconds: maxDelay,
-      batchSize,
-      batchPauseMinutes,
-      simulateTyping: true,
-    };
-    onSaveAntiBanSettings(updated);
+    onSaveAntiBanSettings(settingsNow);
+  };
+
+  // Lista de quem pediu para sair
+  const handleScanOptOuts = () => {
+    const ids = new Set(detectOptOutIds(contacts, messages));
+    if (ids.size > 0) onSaveContacts(contacts.map((c) => (ids.has(c.id) ? withOptOut(c, true) : c)));
+    setOptOutMessage(
+      ids.size > 0
+        ? `${ids.size} contato(s) pediram para sair e foram excluídos dos disparos.`
+        : 'Nenhum pedido de saída novo nas conversas carregadas.'
+    );
+  };
+
+  const handlePasteOptOuts = () => {
+    const ids = new Set(matchContactsByPhones(contacts, optOutPaste));
+    if (ids.size > 0) onSaveContacts(contacts.map((c) => (ids.has(c.id) ? withOptOut(c, true) : c)));
+    setOptOutMessage(
+      ids.size > 0
+        ? `${ids.size} contato(s) excluídos dos disparos.`
+        : 'Nenhum contato da agenda corresponde a esses números.'
+    );
+    setOptOutPaste('');
+  };
+
+  const handleReactivate = (contactId: string) => {
+    onSaveContacts(contacts.map((c) => (c.id === contactId ? withOptOut(c, false) : c)));
   };
 
   // Start Mass Sending Execution
@@ -294,47 +368,29 @@ export const MassSenderView: React.FC<MassSenderViewProps> = ({
       return;
     }
 
-    const campaignContacts = onlyPending ? pendingContactsForProfile : targetContacts;
+    // Quem respondeu SAIR desde o último disparo sai da fila agora (e fica marcado para sempre)
+    const newOptOutIds = new Set(detectOptOutIds(contacts, messages));
+    if (newOptOutIds.size > 0) {
+      onSaveContacts(contacts.map((c) => (newOptOutIds.has(c.id) ? withOptOut(c, true) : c)));
+    }
+
+    const campaignContacts = (onlyPending ? pendingContactsForProfile : targetContacts).filter(
+      (c) => !newOptOutIds.has(c.id)
+    );
 
     if (campaignContacts.length === 0) {
       alert('Nenhum contato pendente para este perfil. Todos os contatos já foram enviados.');
       return;
     }
 
-    if (dispatchMode === 'scheduled') {
-      if (!scheduledDateTime) {
-        alert('Por favor, informe a data e horário para agendamento.');
-        return;
-      }
-
-      const scheduledCampaign: Campaign = {
-        id: `camp_${Date.now()}`,
-        name: campaignName.trim(),
-        targetProfileId: targetProfile.id,
-        selectedTemplateIds,
-        scheduledFor: new Date(scheduledDateTime).toISOString(),
-        status: 'scheduled',
-        totalContacts: campaignContacts.length,
-        sentCount: 0,
-        failedCount: 0,
-        antiBanSettings: {
-          enableMessageSpinning: enableSpinning,
-          enableSpintax,
-          enableZeroWidthNoise: enableZeroWidth,
-          minDelaySeconds: minDelay,
-          maxDelaySeconds: maxDelay,
-          batchSize,
-          batchPauseMinutes,
-          simulateTyping: true,
-        },
-        logs: [],
-        createdAt: new Date().toISOString(),
-      };
-
-      onSaveCampaign(scheduledCampaign);
-      alert(`Campanha "${campaignName}" agendada com sucesso para ${new Date(scheduledDateTime).toLocaleString('pt-BR')}!`);
+    // Só começa se puder enviar agora. Limite por hora: o envio espera sozinho. Horário e limite diário: volte mais tarde.
+    const gate = checkSendGate(settingsNow, collectSendLogs(campaigns), Date.now());
+    if (!gate.ok && gate.kind !== 'hourly') {
+      alert(`Não é possível iniciar agora.\n\n${gate.message}`);
       return;
     }
+    setStopNotice(null);
+    autoPausedIdRef.current = null;
 
     const existingRunningCampaign = campaigns
       .filter((campaign) => campaign.targetProfileId === targetProfile.id)
@@ -342,7 +398,7 @@ export const MassSenderView: React.FC<MassSenderViewProps> = ({
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())[0];
 
     if (existingRunningCampaign) {
-      const pendingContacts = getPendingContacts(existingRunningCampaign.logs);
+      const pendingContacts = getPendingContacts(existingRunningCampaign.logs).filter((c) => !newOptOutIds.has(c.id));
       if (pendingContacts.length === 0) {
         alert('Todos os contatos deste perfil já foram enviados nesta campanha.');
         return;
@@ -372,6 +428,26 @@ export const MassSenderView: React.FC<MassSenderViewProps> = ({
     processNextContact(0, campaignId, [], campaignContacts);
   };
 
+  /** Espera N segundos (contagem na tela, respeita "Pausar" e "Cancelar") e continua. */
+  const waitThenContinue = (seconds: number, next: () => void) => {
+    let remaining = seconds;
+    setCountdownSeconds(remaining);
+    const interval = setInterval(() => {
+      if (!isExecutingRef.current) {
+        clearInterval(interval);
+        return;
+      }
+      if (isPausedRef.current) return;
+      remaining -= 1;
+      setCountdownSeconds(remaining);
+      if (remaining <= 0) {
+        clearInterval(interval);
+        next();
+      }
+    }, 1000);
+    executionIntervalRef.current = interval;
+  };
+
   const processNextContact = (
     index: number,
     campaignId: string,
@@ -383,19 +459,34 @@ export const MassSenderView: React.FC<MassSenderViewProps> = ({
       return;
     }
 
+    // Pode enviar agora? (horário permitido, limite por dia e por hora). Checa antes de CADA mensagem.
+    const gate = checkSendGate(settingsNow, collectSendLogs(campaignsRef.current, currentLogs), Date.now());
+    if (!gate.ok) {
+      if (gate.kind === 'hourly') {
+        setGateWait(gate.message ?? null);
+        waitThenContinue(gate.waitSeconds ?? 60, () => processNextContact(index, campaignId, currentLogs, contactQueue));
+      } else {
+        autoPausedIdRef.current = campaignId;
+        setGateWait(null);
+        setStopNotice({
+          title: 'Disparo pausado automaticamente',
+          text: `${gate.message} O progresso está salvo: é só retomar depois.`,
+        });
+        finishCampaign(campaignId, currentLogs, 'paused');
+      }
+      return;
+    }
+    setGateWait(null);
+
     setCurrentContactIndex(index);
     const contact = contactQueue[index];
 
-    // Generate merged obfuscated message
+    // Mensagem personalizada para este contato
     const { message, templateTitle } = generateMergedMessage(
       selectedTemplates,
       contact,
       targetProfile.name,
-      {
-        enableMessageSpinning: enableSpinning,
-        enableSpintax,
-        enableZeroWidthNoise: enableZeroWidth,
-      },
+      settingsNow,
       index
     );
 
@@ -462,11 +553,26 @@ export const MassSenderView: React.FC<MassSenderViewProps> = ({
           )
         );
 
+        // Falhas seguidas: o WhatsApp caiu ou o número foi limitado. Continuar só piora, então pausa.
+        const failuresInARow = consecutiveFailures(updatedLogs);
+        if (settingsNow.stopAfterFailures > 0 && failuresInARow >= settingsNow.stopAfterFailures) {
+          autoPausedIdRef.current = campaignId;
+          setStopNotice({
+            title: 'Disparo pausado automaticamente',
+            text: `${failuresInARow} falhas seguidas (último erro: ${sendResult.error || 'desconhecido'}). Confira a conexão do WhatsApp na aba Conexão antes de retomar: insistir nesse estado só piora a situação do número.`,
+          });
+          finishCampaign(campaignId, updatedLogs, 'paused');
+          return;
+        }
+
         // Process next if not cancelled. If we reached the configured batch limit,
         // pause for the regulator cooldown before continuing.
         if (isExecutingRef.current) {
           if (shouldPauseAfterBatch) {
-            const pauseSeconds = Math.max(1, batchPauseMinutes * 60);
+            // pausa sorteada entre o mínimo e o máximo configurados (em segundos)
+            const pauseMinS = Math.max(1, batchPauseMinutes * 60);
+            const pauseMaxS = Math.max(pauseMinS, batchPauseMaxMinutes * 60);
+            const pauseSeconds = Math.round(pauseMinS + Math.random() * (pauseMaxS - pauseMinS));
             setCountdownSeconds(pauseSeconds);
             setTimeout(() => {
               if (isExecutingRef.current && !isPausedRef.current) {
@@ -521,6 +627,12 @@ export const MassSenderView: React.FC<MassSenderViewProps> = ({
       }
     }
   };
+
+  // O que cabe hoje, de acordo com o histórico de envios
+  const nowMs = Date.now();
+  const allSendLogs = collectSendLogs(campaigns, activeLogs);
+  const dailyCap = effectiveDailyCap(settingsNow, allSendLogs, nowMs);
+  const sentLast24h = countSends(allSendLogs, nowMs, 24 * 60 * 60 * 1000);
 
   return (
     <div className="space-y-6">
@@ -590,6 +702,25 @@ export const MassSenderView: React.FC<MassSenderViewProps> = ({
             className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-semibold shadow-2xs transition cursor-pointer self-start sm:self-center shrink-0"
           >
             Conectar WhatsApp Agora
+          </button>
+        </div>
+      )}
+
+      {stopNotice && (
+        <div role="alert" className="bg-amber-50 border border-amber-300 rounded-xl p-4 flex items-start justify-between gap-3 shadow-2xs">
+          <div className="flex items-start gap-3">
+            <ShieldAlert className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+            <div>
+              <h4 className="text-sm font-bold text-amber-900">{stopNotice.title}</h4>
+              <p className="text-xs text-amber-800 mt-0.5">{stopNotice.text}</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setStopNotice(null)}
+            className="text-xs font-semibold text-amber-900 hover:underline cursor-pointer shrink-0"
+          >
+            Entendi
           </button>
         </div>
       )}
@@ -695,6 +826,77 @@ export const MassSenderView: React.FC<MassSenderViewProps> = ({
                 </div>
               </div>
             )}
+
+            {/* Quem pediu para sair */}
+            <div className="border border-gray-200 rounded-lg">
+              <button
+                type="button"
+                id="btn-toggle-optout"
+                onClick={() => setShowOptOutPanel((v) => !v)}
+                className="w-full flex items-center justify-between gap-2 px-3 py-2 text-xs font-semibold text-gray-700 hover:bg-gray-50 rounded-lg cursor-pointer"
+              >
+                <span className="flex items-center gap-2">
+                  <UserX className="w-4 h-4 text-gray-500" />
+                  Pediram para sair (não recebem mensagens)
+                </span>
+                <span className="px-2 py-0.5 rounded-full bg-gray-100 text-gray-700">
+                  {optedOutContacts.length} neste perfil
+                </span>
+              </button>
+
+              {showOptOutPanel && (
+                <div className="px-3 pb-3 pt-3 space-y-3 border-t border-gray-100">
+                  <p className="text-[11px] text-gray-500 leading-snug">
+                    Quem responde SAIR (ou PARAR, CANCELAR…) fica nesta lista e nunca entra em um disparo. O app
+                    procura esses pedidos nas conversas sempre que um disparo começa. Você também pode procurar agora ou
+                    colar números para excluir.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={handleScanOptOuts}
+                    className="px-3 py-1.5 rounded-lg border border-gray-300 text-xs font-medium text-gray-700 hover:bg-gray-50 cursor-pointer"
+                  >
+                    Procurar pedidos nas conversas
+                  </button>
+                  <div className="space-y-1.5">
+                    <textarea
+                      value={optOutPaste}
+                      onChange={(e) => setOptOutPaste(e.target.value)}
+                      rows={2}
+                      placeholder="Cole números (um por linha) para excluir dos disparos"
+                      className="w-full px-3 py-2 rounded-lg border border-gray-300 text-xs focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={handlePasteOptOuts}
+                      disabled={!optOutPaste.trim()}
+                      className="px-3 py-1.5 rounded-lg bg-gray-800 text-white text-xs font-medium hover:bg-gray-900 disabled:opacity-50 cursor-pointer"
+                    >
+                      Excluir estes números
+                    </button>
+                  </div>
+                  {optOutMessage && <p className="text-[11px] font-semibold text-emerald-700">{optOutMessage}</p>}
+                  {optedOutContacts.length > 0 && (
+                    <ul className="max-h-40 overflow-y-auto divide-y divide-gray-100 border border-gray-200 rounded-lg text-xs">
+                      {optedOutContacts.map((c) => (
+                        <li key={c.id} className="flex items-center justify-between gap-2 px-3 py-1.5">
+                          <span className="truncate">
+                            {c.name} <span className="font-mono text-gray-400">{c.phone}</span>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleReactivate(c.id)}
+                            className="text-emerald-700 hover:underline shrink-0 cursor-pointer"
+                          >
+                            Reativar
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
 
           {/* Step 2: Templates & Message Merging Options */}
@@ -724,7 +926,7 @@ export const MassSenderView: React.FC<MassSenderViewProps> = ({
                       Mesclagem Anti-Bloqueio do WhatsApp
                     </h4>
                     <p className="text-xs text-emerald-800 mt-0.5">
-                      Mescla e alterna os modelos selecionados para que cada contato receba uma versão diferente, evitando detecção de spam.
+                      Alterna os modelos selecionados (e as variações do Spintax) para que cada contato receba uma mensagem diferente e mais pessoal.
                     </p>
                   </div>
                 </div>
@@ -740,6 +942,12 @@ export const MassSenderView: React.FC<MassSenderViewProps> = ({
                 </label>
               </div>
 
+              {enableSpinning && enableZeroWidth && (
+                <p className="pt-2 text-[11px] text-amber-800">
+                  ⚠️ Os caracteres invisíveis tentam driblar a detecção de mensagens repetidas do WhatsApp, o que vai contra
+                  as políticas deles, e podem quebrar links e telefones. Recomendamos deixar desligado.
+                </p>
+              )}
               {enableSpinning && (
                 <div className="pt-2 border-t border-emerald-200/60 flex flex-wrap gap-4 text-[11px] text-emerald-900 font-medium">
                   <label className="flex items-center gap-1.5 cursor-pointer">
@@ -758,7 +966,7 @@ export const MassSenderView: React.FC<MassSenderViewProps> = ({
                       onChange={(e) => setEnableZeroWidth(e.target.checked)}
                       className="rounded text-emerald-600 focus:ring-emerald-500"
                     />
-                    Ofuscação de hash invisível
+                    Caracteres invisíveis (não recomendado)
                   </label>
                 </div>
               )}
@@ -877,23 +1085,172 @@ export const MassSenderView: React.FC<MassSenderViewProps> = ({
 
               <div>
                 <label className="block text-xs font-semibold uppercase tracking-wider text-gray-700 mb-1">
-                  Pausa entre lotes (minutos)
+                  Pausa mínima entre lotes (minutos)
                 </label>
                 <input
                   type="number"
                   min={1}
                   max={120}
                   value={batchPauseMinutes}
-                  onChange={(e) => setBatchPauseMinutes(Math.max(1, Number(e.target.value) || 1))}
+                  onChange={(e) => {
+                    const v = Math.max(1, Number(e.target.value) || 1);
+                    setBatchPauseMinutes(v);
+                    if (batchPauseMaxMinutes < v) setBatchPauseMaxMinutes(v);
+                  }}
+                  className="w-full px-3 py-2 rounded-lg border border-gray-300 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold uppercase tracking-wider text-gray-700 mb-1">
+                  Pausa máxima entre lotes (minutos)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={120}
+                  value={batchPauseMaxMinutes}
+                  onChange={(e) => setBatchPauseMaxMinutes(Math.max(1, Number(e.target.value) || 1))}
+                  onBlur={() => setBatchPauseMaxMinutes((m) => Math.max(m, batchPauseMinutes))}
                   className="w-full px-3 py-2 rounded-lg border border-gray-300 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
                 />
               </div>
 
               <div className="sm:col-span-2">
                 <p className="text-xs text-gray-500">
-                  🛡️ <strong>Variação Humana:</strong> Entre cada envio, o sistema aguarda um tempo randômico entre {minDelay}s e {maxDelay}s. Quando o lote atingir {batchSize} contatos, ele faz uma pausa preventiva de {batchPauseMinutes} minuto(s) antes de continuar.
+                  🛡️ <strong>Variação Humana:</strong> Entre cada envio, o sistema aguarda um tempo randômico entre {minDelay}s e {maxDelay}s. Quando o lote atingir {batchSize} contatos, ele faz uma pausa preventiva sorteada entre {batchPauseMinutes} e {Math.max(batchPauseMinutes, batchPauseMaxMinutes)} minuto(s) antes de continuar.
                 </p>
               </div>
+            </div>
+
+            {/* Limites e segurança do número */}
+            <div className="border-t border-gray-100 pt-4 space-y-4">
+              <h4 className="text-xs font-bold text-gray-900 uppercase tracking-wider flex items-center gap-1.5">
+                <ShieldCheck className="w-4 h-4 text-emerald-600" />
+                Limites e segurança do número
+              </h4>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label htmlFor="limit-hourly" className="block text-xs font-semibold uppercase tracking-wider text-gray-700 mb-1">
+                    Máximo por hora
+                  </label>
+                  <input
+                    id="limit-hourly"
+                    type="number"
+                    min={1}
+                    max={500}
+                    value={hourlyLimit}
+                    onChange={(e) => setHourlyLimit(Math.max(1, Number(e.target.value) || 1))}
+                    className="w-full px-3 py-2 rounded-lg border border-gray-300 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="limit-daily" className="block text-xs font-semibold uppercase tracking-wider text-gray-700 mb-1">
+                    Máximo por dia (24 h)
+                  </label>
+                  <input
+                    id="limit-daily"
+                    type="number"
+                    min={1}
+                    max={2000}
+                    value={dailyLimit}
+                    onChange={(e) => setDailyLimit(Math.max(1, Number(e.target.value) || 1))}
+                    className="w-full px-3 py-2 rounded-lg border border-gray-300 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="limit-failures" className="block text-xs font-semibold uppercase tracking-wider text-gray-700 mb-1">
+                    Pausar após falhas seguidas
+                  </label>
+                  <input
+                    id="limit-failures"
+                    type="number"
+                    min={0}
+                    max={50}
+                    value={stopAfterFailures}
+                    onChange={(e) => setStopAfterFailures(Math.max(0, Number(e.target.value) || 0))}
+                    className="w-full px-3 py-2 rounded-lg border border-gray-300 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                  <span className="text-[11px] text-gray-500 mt-1 block">0 desliga a parada automática.</span>
+                </div>
+
+                <label className="flex items-start gap-2 text-xs text-gray-700 cursor-pointer pt-5">
+                  <input
+                    type="checkbox"
+                    checked={warmupEnabled}
+                    onChange={(e) => setWarmupEnabled(e.target.checked)}
+                    className="mt-0.5 rounded text-emerald-600 focus:ring-emerald-500"
+                  />
+                  <span>
+                    <strong>Aquecimento gradual:</strong> o limite diário começa em 20 mensagens e dobra a cada dia desde o
+                    primeiro envio.
+                  </span>
+                </label>
+
+                <div className="sm:col-span-2 space-y-2">
+                  <label className="flex items-center gap-2 text-xs text-gray-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={sendWindowEnabled}
+                      onChange={(e) => setSendWindowEnabled(e.target.checked)}
+                      className="rounded text-emerald-600 focus:ring-emerald-500"
+                    />
+                    <strong>Só enviar dentro do horário permitido</strong>
+                  </label>
+                  {sendWindowEnabled && (
+                    <div className="flex items-center gap-2 text-xs text-gray-700">
+                      das
+                      <input
+                        type="time"
+                        value={sendWindowStart}
+                        onChange={(e) => setSendWindowStart(e.target.value || '08:00')}
+                        aria-label="Início do horário permitido"
+                        className="px-2 py-1.5 rounded-lg border border-gray-300 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                      />
+                      às
+                      <input
+                        type="time"
+                        value={sendWindowEnd}
+                        onChange={(e) => setSendWindowEnd(e.target.value || '20:00')}
+                        aria-label="Fim do horário permitido"
+                        className="px-2 py-1.5 rounded-lg border border-gray-300 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                      />
+                      <span className="text-gray-400">(horário do seu computador)</span>
+                    </div>
+                  )}
+                </div>
+
+                <div className="sm:col-span-2 space-y-2">
+                  <label className="flex items-center gap-2 text-xs text-gray-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={appendOptOutFooter}
+                      onChange={(e) => setAppendOptOutFooter(e.target.checked)}
+                      className="rounded text-emerald-600 focus:ring-emerald-500"
+                    />
+                    <strong>Incluir em cada mensagem como sair da lista</strong>
+                  </label>
+                  {appendOptOutFooter && (
+                    <input
+                      type="text"
+                      value={optOutFooterText}
+                      onChange={(e) => setOptOutFooterText(e.target.value)}
+                      aria-label="Texto para sair da lista"
+                      className="w-full px-3 py-2 rounded-lg border border-gray-300 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                    />
+                  )}
+                </div>
+              </div>
+
+              <p id="send-capacity" className="text-xs text-gray-600 bg-gray-50 border border-gray-200 rounded-lg p-3">
+                📊 Nas últimas 24 h: <strong>{sentLast24h}</strong> mensagens enviadas. Hoje cabem até{' '}
+                <strong>{dailyCap.cap}</strong>
+                {dailyCap.limitedByWarmup && <> (aquecimento: dia {dailyCap.warmupDay + 1})</>}. Se a campanha passar disso,
+                ela pausa sozinha e o progresso fica salvo.
+              </p>
             </div>
           </div>
         </div>
@@ -906,7 +1263,7 @@ export const MassSenderView: React.FC<MassSenderViewProps> = ({
               <span className="w-5 h-5 rounded-full bg-emerald-100 text-emerald-700 font-bold text-xs flex items-center justify-center">
                 4
               </span>
-              Agendamento &amp; Identificação
+              Identificação
             </h3>
 
             <div className="space-y-3">
@@ -923,52 +1280,13 @@ export const MassSenderView: React.FC<MassSenderViewProps> = ({
                 />
               </div>
 
-              {/* Immediate vs Scheduled Radio */}
-              <div className="space-y-2 pt-1">
-                <label className="block text-xs font-semibold uppercase tracking-wider text-gray-700">
-                  Tipo de Execução:
-                </label>
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setDispatchMode('immediate')}
-                    className={`py-2 px-3 rounded-lg text-xs font-bold border transition cursor-pointer ${
-                      dispatchMode === 'immediate'
-                        ? 'bg-emerald-50 border-emerald-500 text-emerald-900 shadow-2xs'
-                        : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-50'
-                    }`}
-                  >
-                    🚀 Envio Imediato
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setDispatchMode('scheduled')}
-                    className={`py-2 px-3 rounded-lg text-xs font-bold border transition cursor-pointer ${
-                      dispatchMode === 'scheduled'
-                        ? 'bg-emerald-50 border-emerald-500 text-emerald-900 shadow-2xs'
-                        : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-50'
-                    }`}
-                  >
-                    📅 Agendar Disparo
-                  </button>
-                </div>
+              <div className="flex items-start gap-2 text-[11px] text-gray-600 bg-gray-50 border border-gray-200 rounded-lg p-2.5">
+                <Info className="w-4 h-4 shrink-0 mt-px text-emerald-600" />
+                <span>
+                  O envio começa quando você clicar e continua enquanto esta página estiver aberta. O agendamento foi
+                  retirado: ele só guardava a campanha e nenhum envio era disparado no horário marcado.
+                </span>
               </div>
-
-              {/* Date time picker if scheduled */}
-              {dispatchMode === 'scheduled' && (
-                <div className="space-y-1 pt-1">
-                  <label className="block text-xs font-semibold uppercase tracking-wider text-gray-700">
-                    Data e Horário do Disparo:
-                  </label>
-                  <input
-                    type="datetime-local"
-                    value={scheduledDateTime}
-                    onChange={(e) => setScheduledDateTime(e.target.value)}
-                    className="w-full px-3 py-2 rounded-lg border border-gray-300 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500 bg-white"
-                    required
-                  />
-                </div>
-              )}
             </div>
           </div>
 
@@ -1041,17 +1359,8 @@ export const MassSenderView: React.FC<MassSenderViewProps> = ({
               disabled={isExecuting || targetContacts.length === 0}
               className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 disabled:bg-gray-300 text-white font-bold rounded-xl text-sm shadow-md transition flex items-center justify-center gap-2 cursor-pointer disabled:cursor-not-allowed"
             >
-              {dispatchMode === 'immediate' ? (
-                <>
-                  <Play className="w-4 h-4 fill-white" />
-                  Iniciar Disparo em Massa Agora
-                </>
-              ) : (
-                <>
-                  <Calendar className="w-4 h-4" />
-                  Confirmar Agendamento da Campanha
-                </>
-              )}
+              <Play className="w-4 h-4 fill-white" />
+              Iniciar Disparo em Massa Agora
             </button>
           </div>
         </div>
@@ -1154,6 +1463,12 @@ export const MassSenderView: React.FC<MassSenderViewProps> = ({
               </div>
             </div>
 
+            {gateWait && (
+              <p role="status" className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2.5">
+                {gateWait}
+              </p>
+            )}
+
             {/* Live Feed Logs */}
             <div className="space-y-2">
               <span className="text-xs font-bold text-gray-700 uppercase tracking-wider block">
@@ -1180,9 +1495,18 @@ export const MassSenderView: React.FC<MassSenderViewProps> = ({
                         <p className="text-gray-600 truncate text-[11px]">{log.messageSent}</p>
                       </div>
 
-                      <span className="inline-flex items-center gap-1 text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded text-[10px] font-bold shrink-0">
-                        <Check className="w-3 h-3" /> Entregue ({log.delayUsedSeconds}s)
-                      </span>
+                      {log.status === 'success' ? (
+                        <span className="inline-flex items-center gap-1 text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded text-[10px] font-bold shrink-0">
+                          <Check className="w-3 h-3" /> Enviado ({log.delayUsedSeconds}s)
+                        </span>
+                      ) : (
+                        <span
+                          title={log.error}
+                          className="inline-flex items-center gap-1 text-red-700 bg-red-50 px-2 py-0.5 rounded text-[10px] font-bold shrink-0"
+                        >
+                          <AlertTriangle className="w-3 h-3" /> Falhou
+                        </span>
+                      )}
                     </div>
                   ))
                 )}

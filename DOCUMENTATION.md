@@ -343,30 +343,36 @@ Definido em `prisma/schema.prisma`, o banco conta com 7 tabelas normalizadas:
 
 ---
 
-## 6. 🛡️ Motor Anti-Ban: Como Funciona
+## 6. 🛡️ Envio em massa: variação das mensagens e segurança do número
 
-Implementado em `src/lib/antiBanEngine.ts`:
+> **Aviso:** nenhuma configuração garante que um número não seja banido. A política do WhatsApp proíbe mensagens em massa sem consentimento, e o motivo mais comum de banimento é o destinatário denunciar ou bloquear. As regras abaixo reduzem o risco e protegem quem recebe; o essencial é **enviar só para quem pediu para receber**.
 
-1. **Spintax Dinâmico Recursivo (`resolveSpintax`):**
-   - Sintaxe: `{Opção 1|Opção 2|Opção 3}`.
-   - Suporta aninhamento. O algoritmo substitui cada bloco por uma opção sorteada aleatoriamente a cada contato.
-2. **Injeção de Ruído Invisível Zero-Width (`injectZeroWidthNoise`):**
-   - Injeta caracteres Unicode invisíveis (`\u200B`, `\u200C`, `\u200D`, `\uFEFF`) entre palavras com probabilidade aleatória de 35%.
-   - **Efeito:** Para o destinatário humano, o texto é 100% legível e idêntico; para os algoritmos de hash do WhatsApp (anti-spam), cada mensagem enviada possui uma assinatura SHA-256 completamente distinta.
-3. **Delays Humanizados Aleatórios (`getRandomDelay`):**
-   - Variação randômica entre o tempo mínimo (`minDelaySeconds`, padrão: 4s) e máximo (`maxDelaySeconds`, padrão: 10s).
-4. **Pausa Preventiva em Lotes (`batchSize` / `batchPauseMinutes`):**
-   - A cada $N$ envios (ex: 15 mensagens), o sistema pausa o envio por $M$ minutos antes de continuar.
-5. **Rotação de Templates (Spinning):**
-   - Se mais de um template for marcado para a campanha, o motor alterna entre eles a cada contato disparado.
-6. **Variáveis Contextuais Dinâmicas (`resolveVariables`):**
-   - `{nome}`: Nome completo
-   - `{primeiro_nome}` / `{primeironome}`: Primeiro nome
-   - `{saudacao}`: "Bom dia", "Boa tarde" ou "Boa noite" calculado com base no fuso/hora atual
-   - `{telefone}`: Telefone formatado
-   - `{perfil}`: Nome do segmento de contato
-   - `{protocolo}`: Código numérico randômico de 6 dígitos gerado na hora
-   - `{data}`: Data atual formatada (DD/MM/AAAA)
+Código: `src/lib/antiBanEngine.ts` (mensagem), `src/lib/sendSafety.ts` (regras de segurança, funções puras) e `src/components/MassSenderView.tsx` (o laço de envio, que roda **na aba do navegador**: fechar a aba interrompe a campanha; o progresso fica salvo e dá para retomar).
+
+### 6.1. Variação das mensagens
+1. **Rodízio de modelos** (`enableMessageSpinning`): o contato nº `i` recebe o modelo `i mod N`.
+2. **Spintax** `{Oi|Olá|E aí}`: sorteia uma opção por contato, com blocos aninhados (`resolveSpintax`). Só blocos com `|` variam; `{nome}` etc. são preservados até `resolveVariables`.
+3. **Variáveis** (`resolveVariables`): `{nome}`, `{primeiro_nome}`, `{telefone}`, `{perfil}` (perfil da campanha), `{data}`, `{saudacao}` (hora do navegador), `{protocolo}` (número aleatório, não registrado).
+4. **Caracteres invisíveis** (`enableZeroWidthNoise`): **desligado por padrão e não recomendado**. Injeta caracteres de largura zero para mudar o conteúdo sem mudar o que se vê, ou seja, tenta driblar a detecção de mensagens repetidas do WhatsApp (contra as políticas deles) e pode quebrar links e telefones. Configurações antigas com isso ligado foram desligadas na migração (versão 2); quem ligar de novo tem a escolha respeitada.
+5. **Rodapé para sair da lista** (`appendOptOutFooter`, ligado por padrão): acrescenta "Para não receber mais mensagens, responda SAIR." (texto editável) ao fim de cada mensagem, depois das demais transformações.
+
+### 6.2. Ritmo
+6. **Atraso aleatório** entre mensagens: inteiro entre o mínimo e o máximo (padrão 8–18 s; a tela aceita mínimo 2–60 s e máximo 3–120 s).
+7. **Pausa por lote**: a cada N envios (padrão 25), pausa X minutos (padrão 5).
+8. **Digitando**: o gateway envia `delay: 1200` (1,2 s fixo). `simulateTyping` é só um marcador salvo.
+
+### 6.3. Limites e proteções (campos de `AntiBanSettings`, normalizados por `normalizeAntiBan` em `storage.ts`)
+9. **Máximo por hora** (`hourlyLimit`, padrão 50) e **por dia** (`dailyLimit`, padrão 200), em janelas móveis de 60 min e 24 h, contando todas as campanhas do usuário e também as falhas. Ao atingir o limite por hora, o envio **espera sozinho** e continua; ao atingir o diário, **pausa** a campanha (`paused`) com o progresso salvo.
+10. **Aquecimento** (`warmupEnabled`, ligado): o limite diário efetivo começa em 20 e dobra a cada dia desde o primeiro envio registrado, até o limite configurado.
+11. **Parada por falhas seguidas** (`stopAfterFailures`, padrão 5; 0 desliga): pausa a campanha para não insistir quando o WhatsApp caiu ou o número foi limitado.
+12. **Horário permitido** (`sendWindowEnabled`, padrão 08:00–20:00, horário do computador; aceita janela que vira a meia-noite): fora dele a campanha não inicia e, se chegar a hora no meio do envio, pausa.
+13. **Quem pediu para sair**: marcado em `contacts.customData.optout_em` (sem migração de banco), nunca entra na fila. O app procura pedidos (mensagens recebidas que sejam, por inteiro, "SAIR", "PARAR", "CANCELAR", "NÃO QUERO MAIS"…) nas conversas **ao iniciar cada disparo**, há um botão para procurar na hora, e dá para colar números para excluir e reativar contatos (painel "Pediram para sair" na tela de Disparo). O casamento de telefones usa os 8 últimos dígitos.
+14. As verificações 9, 12 e a parada acontecem **antes de cada mensagem** (`checkSendGate`). Quando o próprio app pausa uma campanha, o aviso "deseja retomar?" não abre na hora.
+
+### 6.4. Limitações conhecidas
+- O envio depende da aba aberta (temporizadores do navegador). Rodar no servidor, com agendamento real, ainda não existe: por isso o **agendamento foi retirado** da tela (antes ele só guardava a campanha e nada a disparava; campanhas antigas com status `scheduled` nunca rodaram).
+- O motivo da pausa automática aparece na tela na hora, mas não é gravado na campanha.
+- Os limites valem por usuário (histórico do app), não enxergam envios feitos fora dele no mesmo número.
 
 ---
 

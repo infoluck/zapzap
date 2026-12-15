@@ -58,8 +58,21 @@ export interface AntiBanSettings {
   minDelaySeconds: number; // ex: 4
   maxDelaySeconds: number; // ex: 12
   batchSize: number; // pausar a cada X envios
-  batchPauseMinutes: number; // tempo de pausa preventiva
+  batchPauseMinutes: number; // pausa preventiva entre lotes: mínimo (minutos)
+  batchPauseMaxMinutes: number; // pausa preventiva entre lotes: máximo (minutos); sorteada entre mínimo e máximo
   simulateTyping: boolean; // simular presença digitando
+
+  // --- Limites e segurança (campos novos; configurações antigas recebem os padrões em normalizeAntiBan) ---
+  dailyLimit: number; // máximo de mensagens em 24 h (janela móvel)
+  hourlyLimit: number; // máximo de mensagens em 60 min (janela móvel)
+  warmupEnabled: boolean; // o limite diário cresce aos poucos a partir do primeiro envio
+  stopAfterFailures: number; // pausa a campanha após N falhas seguidas (0 = não parar)
+  sendWindowEnabled: boolean; // só envia dentro do horário permitido
+  sendWindowStart: string; // "HH:MM"
+  sendWindowEnd: string; // "HH:MM"
+  appendOptOutFooter: boolean; // acrescenta "responda SAIR para não receber mais" a cada mensagem
+  optOutFooterText: string;
+  settingsVersion?: number; // controla a migração dos padrões
 }
 
 export interface ChatMessage {
