@@ -141,9 +141,21 @@ export function checkSendGate(settings: AntiBanSettings, logs: LogLike[], nowMs:
 // ---------------------------------------------------------------------------
 // Falhas seguidas (sinal de que o WhatsApp caiu ou o número foi limitado)
 // ---------------------------------------------------------------------------
-export function consecutiveFailures(logs: Pick<CampaignLogItem, 'status'>[]): number {
+/** Erro que é só do número de destino (não tem WhatsApp / inválido): não indica problema na conexão. */
+export function isInvalidNumberError(error?: string | null): boolean {
+  if (!error) return false;
+  return /not registered|not on whatsapp|n[aã]o (est[aá] )?(registrad|cadastrad)|invalid (number|jid|phone)|n[uú]mero inv[aá]lido|exists"?\s*:\s*false/i.test(error);
+}
+
+/**
+ * Falhas seguidas no fim do histórico. Falhas só do número (sem WhatsApp) são ignoradas: não contam
+ * nem interrompem a sequência, porque o envio seguinte mostra se a conexão está mesmo com problema.
+ */
+export function consecutiveFailures(logs: Pick<CampaignLogItem, 'status' | 'error'>[]): number {
   let n = 0;
-  for (let i = logs.length - 1; i >= 0 && logs[i].status === 'failed'; i--) n++;
+  for (let i = logs.length - 1; i >= 0 && logs[i].status === 'failed'; i--) {
+    if (!isInvalidNumberError(logs[i].error)) n++;
+  }
   return n;
 }
 
