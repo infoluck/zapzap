@@ -40,7 +40,6 @@ import { normalizeAntiBan } from '../lib/storage';
 import {
   checkSendGate,
   collectSendLogs,
-  consecutiveFailures,
   detectOptOutIds,
   effectiveDailyCap,
   isOptedOut,
@@ -116,7 +115,6 @@ export const MassSenderView: React.FC<MassSenderViewProps> = ({
   const [dailyLimit, setDailyLimit] = useState<number>(safe.dailyLimit);
   const [hourlyLimit, setHourlyLimit] = useState<number>(safe.hourlyLimit);
   const [warmupEnabled, setWarmupEnabled] = useState<boolean>(safe.warmupEnabled);
-  const [stopAfterFailures, setStopAfterFailures] = useState<number>(safe.stopAfterFailures);
   const [sendWindowEnabled, setSendWindowEnabled] = useState<boolean>(safe.sendWindowEnabled);
   const [sendWindowStart, setSendWindowStart] = useState<string>(safe.sendWindowStart);
   const [sendWindowEnd, setSendWindowEnd] = useState<string>(safe.sendWindowEnd);
@@ -138,7 +136,7 @@ export const MassSenderView: React.FC<MassSenderViewProps> = ({
     dailyLimit,
     hourlyLimit,
     warmupEnabled,
-    stopAfterFailures,
+    stopAfterFailures: 0, // parada por falhas seguidas removida: falhas são puladas até o fim da lista
     sendWindowEnabled,
     sendWindowStart,
     sendWindowEnd,
@@ -553,17 +551,7 @@ export const MassSenderView: React.FC<MassSenderViewProps> = ({
           )
         );
 
-        // Falhas seguidas: o WhatsApp caiu ou o número foi limitado. Continuar só piora, então pausa.
-        const failuresInARow = consecutiveFailures(updatedLogs);
-        if (settingsNow.stopAfterFailures > 0 && failuresInARow >= settingsNow.stopAfterFailures) {
-          autoPausedIdRef.current = campaignId;
-          setStopNotice({
-            title: 'Disparo pausado automaticamente',
-            text: `${failuresInARow} falhas seguidas (último erro: ${sendResult.error || 'desconhecido'}). Confira a conexão do WhatsApp na aba Conexão antes de retomar: insistir nesse estado só piora a situação do número.`,
-          });
-          finishCampaign(campaignId, updatedLogs, 'paused');
-          return;
-        }
+        // Falhas não interrompem a campanha: o contato fica registrado como "Falhou" e o envio segue para o próximo.
 
         // Process next if not cancelled. If we reached the configured batch limit,
         // pause for the regulator cooldown before continuing.
@@ -1161,21 +1149,9 @@ export const MassSenderView: React.FC<MassSenderViewProps> = ({
                   />
                 </div>
 
-                <div>
-                  <label htmlFor="limit-failures" className="block text-xs font-semibold uppercase tracking-wider text-gray-700 mb-1">
-                    Pausar após falhas seguidas
-                  </label>
-                  <input
-                    id="limit-failures"
-                    type="number"
-                    min={0}
-                    max={50}
-                    value={stopAfterFailures}
-                    onChange={(e) => setStopAfterFailures(Math.max(0, Number(e.target.value) || 0))}
-                    className="w-full px-3 py-2 rounded-lg border border-gray-300 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
-                  />
-                  <span className="text-[11px] text-gray-500 mt-1 block">0 desliga a parada automática.</span>
-                </div>
+                <p className="text-[11px] text-gray-500 self-end pb-1">
+                  Contatos com falha (ex.: número sem WhatsApp) são pulados e o disparo segue até o fim da lista.
+                </p>
 
                 <label className="flex items-start gap-2 text-xs text-gray-700 cursor-pointer pt-5">
                   <input

@@ -33,7 +33,7 @@ export const DEFAULT_ANTIBAN: AntiBanSettings = {
   dailyLimit: 200,
   hourlyLimit: 50,
   warmupEnabled: true,
-  stopAfterFailures: 5,
+  stopAfterFailures: 0, // sem parada automática: falhas são puladas
   sendWindowEnabled: true,
   sendWindowStart: '08:00',
   sendWindowEnd: '20:00',
@@ -53,6 +53,7 @@ export function normalizeAntiBan(saved?: Partial<AntiBanSettings> | null): AntiB
     merged.enableZeroWidthNoise = false;
     merged.settingsVersion = ANTIBAN_SETTINGS_VERSION;
   }
+  merged.stopAfterFailures = 0; // a parada por falhas seguidas foi removida
   // o máximo da pausa nunca pode ser menor que o mínimo (configurações antigas só tinham o mínimo)
   if (!(merged.batchPauseMaxMinutes >= merged.batchPauseMinutes)) {
     merged.batchPauseMaxMinutes = merged.batchPauseMinutes;
